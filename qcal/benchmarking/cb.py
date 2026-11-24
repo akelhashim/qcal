@@ -20,6 +20,7 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 from IPython.display import clear_output, display
+from matplotlib.lines import Line2D
 from plotly.colors import qualitative
 from uncertainties import ufloat, unumpy
 from uncertainties.umath import exp as uexp
@@ -1534,73 +1535,68 @@ def CB(
 
             # ---- Plot 1: raw decays --------------------------
             if paulis:
-                pfig = go.Figure()
-
-                if Settings.save_data:
-                    mfig, ax = plt.subplots(
-                        figsize=(6, 5), layout='constrained'
-                    )
-
+                # Gather each Pauli's data once; both backends use it.
+                decays = []
                 for k, pauli in enumerate(paulis):
-                    color = colors[k % len(colors)]
                     nominal = unumpy.nominal_values(
                         pauli_decays[pauli]
                     )
                     all_errs = unumpy.std_devs(pauli_decays[pauli])
                     valid = ~np.isnan(nominal)
                     depths = all_depths[valid]
-                    evs = nominal[valid]
-                    errs = all_errs[valid]
 
                     fit = fits.get(pauli)
                     f_p = pauli_fidelities.get(pauli)
-                    has_fit = (
+                    has_fit = bool(
                         fit is not None and fit.fit_success
                         and depths.size
                     )
-                    label = (
-                        f'{pauli}: f={f_p.n:.4f} ({f_p.s:.4f})'
-                        if has_fit and f_p is not None
-                        else f'{pauli}: Fit' if has_fit else pauli
-                    )
-
-                    pfig.add_trace(
-                        go.Scatter(
-                            x=depths, y=evs, mode='markers',
-                            marker={'size': 8, 'color': color},
-                            error_y={
-                                'type': 'data', 'array': errs,
-                                'visible': True,
-                            },
-                            name=label, legendgroup=pauli,
-                            showlegend=not has_fit,
-                        ),
-                    )
-                    if Settings.save_data:
-                        ax.errorbar(
-                            depths, evs, yerr=errs, fmt='o',
-                            color=color, markersize=6, capsize=3,
-                            label=None if has_fit else label,
-                        )
-
+                    xfit = yfit = None
                     if has_fit:
                         xfit = np.linspace(
                             0, 1.1 * depths.max(), 200
                         )
                         yfit = fit.predict(xfit)
+                    decays.append({
+                        'pauli': pauli,
+                        'color': colors[k % len(colors)],
+                        'depths': depths,
+                        'evs': nominal[valid],
+                        'errs': all_errs[valid],
+                        'has_fit': has_fit,
+                        'xfit': xfit,
+                        'yfit': yfit,
+                        'label': _decay_label(pauli, has_fit, f_p),
+                        # Matplotlib legends sit beside a fixed-size
+                        # figure, so long Pauli strings are abbreviated.
+                        'mpl_label': _decay_label(
+                            _abbreviate_pauli(pauli), has_fit, f_p
+                        ),
+                    })
+
+                pfig = go.Figure()
+                for d in decays:
+                    pfig.add_trace(
+                        go.Scatter(
+                            x=d['depths'], y=d['evs'], mode='markers',
+                            marker={'size': 8, 'color': d['color']},
+                            error_y={
+                                'type': 'data', 'array': d['errs'],
+                                'visible': True,
+                            },
+                            name=d['label'], legendgroup=d['pauli'],
+                            showlegend=not d['has_fit'],
+                        ),
+                    )
+                    if d['has_fit']:
                         pfig.add_trace(
                             go.Scatter(
-                                x=xfit, y=yfit, mode='lines',
-                                line={'color': color, 'width': 2},
-                                name=label, legendgroup=pauli,
+                                x=d['xfit'], y=d['yfit'], mode='lines',
+                                line={'color': d['color'], 'width': 2},
+                                name=d['label'], legendgroup=d['pauli'],
                                 showlegend=True,
                             ),
                         )
-                        if Settings.save_data:
-                            ax.plot(
-                                xfit, yfit, '-', color=color,
-                                label=label,
-                            )
 
                 pfig.update_xaxes(
                     title_text='Cycle Depth',
@@ -1647,10 +1643,34 @@ def CB(
                 pfig.show(config=save_properties)
 
                 if Settings.save_data:
+                    mfig, ax = plt.subplots(
+                        figsize=(8, 5), layout='constrained'
+                    )
+                    for d in decays:
+                        ax.errorbar(
+                            d['depths'], d['evs'], yerr=d['errs'],
+                            fmt='o', color=d['color'], markersize=6,
+                            capsize=3,
+                            label=(
+                                None if d['has_fit'] else d['mpl_label']
+                            ),
+                        )
+                        if d['has_fit']:
+                            ax.plot(
+                                d['xfit'], d['yfit'], '-',
+                                color=d['color'], label=d['mpl_label'],
+                            )
                     ax.set_xlabel('Cycle Depth')
                     ax.set_ylabel('Expectation Value')
                     ax.grid(True)
-                    ax.legend(fontsize=8)
+                    handles, labels = _truncate_legend(
+                        *ax.get_legend_handles_labels()
+                    )
+                    ax.legend(
+                        handles, labels, fontsize=8,
+                        loc='upper left', bbox_to_anchor=(1.02, 1),
+                        borderaxespad=0,
+                    )
                     mfig.suptitle(f'{title_prefix} Pauli Decays')
                     mfig.savefig(
                         self._data_manager._save_path
@@ -1770,7 +1790,10 @@ def CB(
                             'boxstyle': 'round,pad=0.3',
                         },
                     )
-                    plt.xticks(x, pauli_labels, rotation=45, ha='right')
+                    plt.xticks(
+                        x, [_abbreviate_pauli(p) for p in pauli_labels],
+                        rotation=45, ha='right',
+                    )
                     plt.xlabel('Pauli Decay Term', fontsize=15)
                     plt.ylabel('Infidelity', fontsize=15)
                     plt.grid(True)
@@ -2561,3 +2584,75 @@ def _pauli_orbit(
             break
         orbit.append(next_pauli)
     return tuple(orbit)
+
+
+def _decay_label(
+    pauli: str, has_fit: bool, f_p: ufloat | None
+) -> str:
+    """Legend label for one Pauli decay.
+
+    Args:
+        pauli (str): the Pauli string (possibly abbreviated).
+        has_fit (bool): whether the decay was fit successfully.
+        f_p (ufloat | None): the fitted Pauli fidelity, if any.
+
+    Returns:
+        str: 'P: f=0.9876 (0.0012)' when fit with a fidelity, 'P: Fit'
+            when fit without one, and 'P' otherwise.
+    """
+    if not has_fit:
+        return pauli
+    if f_p is None:
+        return f'{pauli}: Fit'
+    return f'{pauli}: f={f_p.n:.4f} ({f_p.s:.4f})'
+
+
+def _abbreviate_pauli(
+    pauli: str, max_len: int = 9, n_keep: int = 3
+) -> str:
+    """Shorten a long Pauli string by eliding its middle.
+
+    For example, 'XYIZZIXZXY' becomes 'XYI...ZXY'.
+
+    Args:
+        pauli (str): the Pauli string.
+        max_len (int, optional): strings at most this long are returned
+            unchanged. Defaults to 9.
+        n_keep (int, optional): number of characters kept at each end.
+            Defaults to 3.
+
+    Returns:
+        str: the (possibly abbreviated) Pauli string.
+    """
+    if len(pauli) <= max_len:
+        return pauli
+    return f'{pauli[:n_keep]}...{pauli[-n_keep:]}'
+
+
+def _truncate_legend(
+    handles: list, labels: list[str], max_entries: int = 12
+) -> tuple[list, list[str]]:
+    """Keep only the first and last legend entries, with a vertical
+    ellipsis between them, when there are too many to list.
+
+    Args:
+        handles (list): legend handles.
+        labels (list[str]): legend labels, one per handle.
+        max_entries (int, optional): maximum number of real entries to
+            show. Defaults to 12.
+
+    Returns:
+        tuple[list, list[str]]: the (possibly truncated) handles and
+            labels.
+    """
+    if len(handles) <= max_entries:
+        return handles, labels
+    n_head = (max_entries + 1) // 2
+    n_tail = max_entries - n_head
+    spacer = Line2D([], [], linestyle='none', marker='none')
+    return (
+        handles[:n_head] + [spacer] + handles[-n_tail:],
+        labels[:n_head]
+        + [f'⋮ ({len(handles) - max_entries} more)']
+        + labels[-n_tail:],
+    )
