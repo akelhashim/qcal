@@ -349,7 +349,7 @@ def RPE(
             Returns:
                 pd.DataFrame: dataframe with columns 'Qubit Label',
                     'Last Trusted Depth', and an angle error column in
-                    both radians and degrees for each angle.
+                    degrees for each angle.
             """
             return self._summary
 
@@ -492,7 +492,6 @@ def RPE(
                     error_deg, unc_deg = round_to_order_error(
                         err_uf.n * 180 / np.pi, err_uf.s * 180 / np.pi
                     )
-                    row[f'{angle} Error (rad.)'] = f'{err_uf.n} ({err_uf.s})'
                     row[f'{angle} Error (deg.)'] = (
                         f'{error_deg} ({unc_deg})'
                     )

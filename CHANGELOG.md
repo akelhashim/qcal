@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- The RPE `summary` table no longer includes the `<angle> Error (rad.)`
+  columns; angle errors are reported in degrees only. Radian values are
+  still available from `trusted_error_est`.
+
 ### Fixed
 
 ### Security
