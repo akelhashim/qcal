@@ -16,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The saved matplotlib CB Pauli-decay figures (`CB_decays*.png/pdf/svg`)
   now place the legend outside the axes. Pauli strings longer than 9
   characters are abbreviated (e.g. `XYI...ZXY`), and when there are more
-  than 12 decays the legend lists only the first and last 6, separated
+  than 24 decays the legend lists only the first and last 12, separated
   by `⋮ (N more)`. Long Pauli strings are likewise abbreviated in the
   x-axis labels of the saved `CB_infidelities*` figures. The interactive
   Plotly figures are unchanged.

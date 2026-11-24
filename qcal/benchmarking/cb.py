@@ -1707,17 +1707,17 @@ def CB(
                             'type': 'data', 'array': yerr,
                             'visible': True
                         },
-                        marker_color='#1f77b4',
+                        marker_color='#636EFA',
                         name='Pauli infidelity',
                         showlegend=False,
                     )
                 )
                 pfig2.add_hrect(
                     y0=e_F.n - e_F.s, y1=e_F.n + e_F.s,
-                    fillcolor='#2CA02C', opacity=0.3, line_width=0,
+                    fillcolor='#00CC96', opacity=0.3, line_width=0,
                 )
                 pfig2.add_hline(
-                    y=e_F.n, line={'color': '#2CA02C', 'dash': 'dash'},
+                    y=e_F.n, line={'color': '#00CC96', 'dash': 'dash'},
                 )
                 pfig2.add_annotation(
                     text=e_F_label,
@@ -1725,9 +1725,9 @@ def CB(
                     x=0.02, y=0.98,
                     xanchor='left', yanchor='top',
                     showarrow=False,
-                    font={'color': '#2CA02C', 'size': 15},
+                    font={'color': '#00CC96', 'size': 15},
                     bgcolor='white',
-                    bordercolor='#2CA02C',
+                    bordercolor='#00CC96',
                     borderwidth=1,
                     borderpad=4,
                 )
@@ -1771,22 +1771,22 @@ def CB(
                         figsize=(min(0.6 * len(pauli_labels) + 3, 12), 5)
                     )
                     x = np.arange(len(pauli_labels))
-                    plt.bar(x, y, yerr=yerr, color='#1f77b4', capsize=3)
+                    plt.bar(x, y, yerr=yerr, color='#636EFA', capsize=3)
                     plt.axhspan(
                         e_F.n - e_F.s, e_F.n + e_F.s,
-                        color='#2CA02C', alpha=0.3,
+                        color='#00CC96', alpha=0.3,
                     )
                     plt.axhline(
-                        e_F.n, color='#2CA02C', linestyle='--'
+                        e_F.n, color='#00CC96', linestyle='--'
                     )
                     plt.text(
                         0.02, 0.98, e_F_label,
                         transform=plt.gca().transAxes,
                         ha='left', va='top',
-                        color='#2CA02C', fontsize=12,
+                        color='#00CC96', fontsize=12,
                         bbox={
                             'facecolor': 'white',
-                            'edgecolor': '#2CA02C',
+                            'edgecolor': '#00CC96',
                             'boxstyle': 'round,pad=0.3',
                         },
                     )
@@ -2630,7 +2630,7 @@ def _abbreviate_pauli(
 
 
 def _truncate_legend(
-    handles: list, labels: list[str], max_entries: int = 12
+    handles: list, labels: list[str], max_entries: int = 24
 ) -> tuple[list, list[str]]:
     """Keep only the first and last legend entries, with a vertical
     ellipsis between them, when there are too many to list.
@@ -2639,7 +2639,8 @@ def _truncate_legend(
         handles (list): legend handles.
         labels (list[str]): legend labels, one per handle.
         max_entries (int, optional): maximum number of real entries to
-            show. Defaults to 12.
+            show. Defaults to 24, about as many 8 pt entries as fit
+            beside a 5 in tall figure.
 
     Returns:
         tuple[list, list[str]]: the (possibly truncated) handles and
