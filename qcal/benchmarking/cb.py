@@ -1660,14 +1660,24 @@ def CB(
                                 d['xfit'], d['yfit'], '-',
                                 color=d['color'], label=d['mpl_label'],
                             )
-                    ax.set_xlabel('Cycle Depth')
-                    ax.set_ylabel('Expectation Value')
+                    ax.set_xlabel('Cycle Depth', fontsize=15)
+                    ax.set_ylabel('Expectation Value', fontsize=15)
+                    ax.tick_params(axis='both', labelsize=12)
                     ax.grid(True)
+                    # Each legend row takes ~1.5x the font size (text +
+                    # labelspacing); keep the legend within ~80% of the
+                    # figure height, leaving one row for the ellipsis.
+                    legend_fontsize = 10
+                    fig_height_pt = mfig.get_figheight() * 72
+                    max_rows = int(
+                        0.8 * fig_height_pt / (1.5 * legend_fontsize)
+                    )
                     handles, labels = _truncate_legend(
-                        *ax.get_legend_handles_labels()
+                        *ax.get_legend_handles_labels(),
+                        max_entries=max_rows - 1,
                     )
                     ax.legend(
-                        handles, labels, fontsize=8,
+                        handles, labels, fontsize=legend_fontsize,
                         loc='upper left', bbox_to_anchor=(1.02, 1),
                         borderaxespad=0,
                     )
@@ -1796,6 +1806,7 @@ def CB(
                     )
                     plt.xlabel('Pauli Decay Term', fontsize=15)
                     plt.ylabel('Infidelity', fontsize=15)
+                    plt.tick_params(axis='both', labelsize=12)
                     plt.grid(True)
                     mfig2.set_tight_layout(True)
                     mfig2.savefig(
@@ -2658,8 +2669,7 @@ def _truncate_legend(
         handles (list): legend handles.
         labels (list[str]): legend labels, one per handle.
         max_entries (int, optional): maximum number of real entries to
-            show. Defaults to 24, about as many 8 pt entries as fit
-            beside a 5 in tall figure.
+            show. Defaults to 24.
 
     Returns:
         tuple[list, list[str]]: the (possibly truncated) handles and
