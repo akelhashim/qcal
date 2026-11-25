@@ -31,6 +31,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- CB Pauli decay fits are now weighted by the per-depth standard error
+  of the mean over randomizations, and the fitted Pauli fidelity
+  uncertainties are taken from those standard errors rather than from
+  the fit residuals. Previously the uncertainties on Pauli fidelities,
+  process fidelity/infidelity, and subsystem infidelities were
+  underestimated with few circuit depths, and were zero with exactly
+  two depths. If any depth has only one randomization, the fit falls
+  back to the previous unweighted behavior and logs a warning.
+
 ### Security
 
 ## [7.0.1] - 2026-11-23

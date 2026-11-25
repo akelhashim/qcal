@@ -2462,6 +2462,7 @@ def _fit_decay_curve(
             whichever case applies).
     """
     evs_arr = unumpy.nominal_values(decay)
+    sems = unumpy.std_devs(decay)
     valid = ~np.isnan(evs_arr)
     if valid.sum() < 2:
         logger.warning(f" Not enough data for {label} ({experiment}).")
@@ -2470,7 +2471,25 @@ def _fit_decay_curve(
     fit = FitExponential()
     params = fit.model.make_params(a=1.0, b=0.01, c=0)
     params['c'].vary = False
-    fit.fit(depths[valid], evs_arr[valid], params=params)
+    # Weight each depth by 1/SEM and take the parameter uncertainty
+    # directly from the SEMs (scale_covar=False), rather than from the
+    # residual scatter about the fit, which is meaningless with few
+    # depths (exactly zero with two). Without a usable SEM at every
+    # depth (e.g. a single randomization), fall back to an unweighted
+    # fit with residual-scaled uncertainties.
+    valid_sems = sems[valid]
+    if np.all(np.isfinite(valid_sems)) and np.all(valid_sems > 0):
+        fit.fit(
+            depths[valid], evs_arr[valid], params=params,
+            weights=1 / valid_sems, scale_covar=False,
+        )
+    else:
+        logger.warning(
+            f" Missing SEM for {label} ({experiment}); fitting "
+            "unweighted, so the fidelity uncertainty is estimated "
+            "from the fit residuals and may be unreliable."
+        )
+        fit.fit(depths[valid], evs_arr[valid], params=params)
     if not fit.fit_success:
         logger.warning(f" Fit failed for {label} ({experiment}).")
         return None, None
