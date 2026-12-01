@@ -13,6 +13,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Quasi-probabilistic readout correction (`qp_readout_correction`,
+  `Results.apply_qp_readout_correction`, `Results(...,
+  rr_char_results=...)`, and the QPU's `rcorr_rr_results`) is much faster
+  for up to 20 qubits. The correction is computed with Walsh-Hadamard transforms and is cached, so correcting many circuits with the same RR characterization computes it once. Results are unchanged, except that `threshold` is no longer
+  used for up to 20 qubits (no quasi-probabilities are discarded), which
+  can change corrected counts by a negligible amount. The non-convergence
+  warning is logged once per RR characterization rather than per circuit.
+  Bitstrings longer than 20 bits use the previous sparse algorithm.
 - The saved matplotlib CB Pauli-decay figures (`CB_decays*.png/pdf/svg`)
   now place the legend outside the axes. Pauli strings longer than 9
   characters are abbreviated (e.g. `XYI...ZXY`), and when there are more

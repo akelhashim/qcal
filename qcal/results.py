@@ -9,7 +9,7 @@ import itertools
 import logging
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from functools import reduce
+from functools import lru_cache, reduce
 from typing import Dict, List, Sequence, Tuple
 
 import numpy as np
@@ -23,6 +23,10 @@ from qcal.math.entropy import classical_entropy
 from qcal.math.probability import hellinger_fidelity, total_variation_distance
 
 logger = logging.getLogger(__name__)
+
+# Bitstrings of at most this many bits are QP readout corrected with dense
+# Walsh-Hadamard transforms (2^n floats); longer ones sparsely.
+_DENSE_MAX_BITS = 20
 
 
 __all__ = (
@@ -924,9 +928,15 @@ def qp_readout_correction(
     p is far from the identity (e.g. after partitioned corrections in the
     presence of correlated errors).
 
-    Bitstrings are encoded as integers and convolved in a vectorized,
-    chunked manner, so the cost scales with the number of observed
-    bitstrings rather than with 2^n.
+    For bitstrings of at most 20 bits, every convolution is performed as an
+    elementwise product in the Walsh-Hadamard domain, which diagonalizes
+    XOR convolution. This costs O(n 2^n) per circuit and no support is
+    truncated, so ``threshold`` is not used. The total correction depends
+    only on ``rr_char_results`` and the settings, so it is cached and
+    reused across calls with the same characterization. Longer bitstrings
+    are encoded as integers and convolved sparsely in a vectorized, chunked
+    manner, so that the cost scales with the number of observed bitstrings
+    rather than with 2^n.
 
     Args:
         results (Results | Dict): measured results to correct. These must be
@@ -940,7 +950,8 @@ def qp_readout_correction(
         threshold (float, optional): quasi-probabilities with magnitude
             less than or equal to this value are discarded when constructing
             the inverse. This bounds the growth of the support for
-            ``order > 1``. Defaults to 1e-8.
+            ``order > 1``. Only used for bitstrings longer than 20 bits.
+            Defaults to 1e-8.
         partitions (Sequence[Sequence[Sequence[int]]] | None, optional):
             levels of disjoint partitions of bitstring indices over which to
             correct before the global correction, e.g.
@@ -972,8 +983,8 @@ def qp_readout_correction(
         raise ValueError('max_iterations must be >= 1!')
 
     # Encode each bitstring as an integer so that bitwise addition mod 2
-    # becomes a vectorized XOR. Every distribution below is stored sparsely
-    # as a pair of arrays: (keys, vals) = (bitstrings, weights).
+    # becomes a vectorized XOR. Every distribution is stored sparsely as a
+    # pair of arrays: (keys, vals) = (bitstrings, weights).
     b_keys, b_vals, n = _to_xor_arrays(results)
     p_keys, p_vals, n_rr_char = _to_xor_arrays(rr_char_results)
     if n != n_rr_char:
@@ -992,82 +1003,33 @@ def qp_readout_correction(
     # correct over increasingly larger partitions of the qubits (Appendix D)
     if partitions is None:
         partitions = [] if p0 > 0.5 else _default_partitions(n)
+    partitions = _validate_partitions(partitions, n)
 
-    for level in partitions:
-        blocks = [tuple(block) for block in level]
-        flat = [i for block in blocks for i in block]
-        if len(flat) != len(set(flat)) or not all(0 <= i < n for i in flat):
-            raise ValueError(
-                f'Partition {blocks} must contain disjoint bitstring indices'
-                f' in [0, {n})!'
-            )
-
-        # The local inverses act on disjoint bits, so their XOR convolution
-        # is their tensor product: Q = q_S1 q_S2 ... q_Sk
-        Q_keys = np.zeros(1, dtype=p_keys.dtype)
-        Q_vals = np.ones(1)
-        for block in blocks:
-            # Zeroing all bits outside of the block marginalizes p over the
-            # block, while keeping its bitstrings embedded in the full space
-            mask = sum(1 << (n - 1 - i) for i in block)
-            if p_keys.dtype != object:
-                mask = p_keys.dtype.type(mask)
-            m_keys, m_vals = _xor_reduce(p_keys & mask, p_vals)
-            q_keys, q_vals = _qp_inverse(
-                m_keys, m_vals, order, threshold, block
-            )
-            Q_keys, Q_vals = _xor_convolve(
-                Q_keys, Q_vals, q_keys, q_vals, threshold
-            )
-        Q_vals = Q_vals / Q_vals.sum()
-
-        # Apply Q to both the data and the error distribution. The latter
-        # becomes the residual error quasi-distribution p' = Q p, which is
-        # closer to the identity, so that larger partitions can be inverted
-        # next. Negligible counts are dropped to bound the data's support.
-        b_keys, b_vals = _xor_convolve(
-            b_keys, b_vals, Q_keys, Q_vals, threshold * b_vals.sum()
+    if n <= _DENSE_MAX_BITS:
+        # The correction depends only on the RR characterization, so it is
+        # computed once and cached across all circuits corrected with it
+        q_hat = _dense_qp_spectrum(
+            tuple(p_keys.tolist()), tuple(p_vals.tolist()), n, order,
+            partitions, max_iterations, tol,
         )
-        p_keys, p_vals = _xor_convolve(
-            p_keys, p_vals, Q_keys, Q_vals, threshold
-        )
-
-    # Global correction over all qubits. This is repeated on the residual
-    # error quasi-distribution until it sufficiently approximates the
-    # identity, since a single correction can converge slowly if p is far
-    # from the identity (e.g. after correcting over partitions in the
-    # presence of correlated errors).
-    for _ in range(max_iterations):
-        q_keys, q_vals = _qp_inverse(p_keys, p_vals, order, threshold)
-        b_keys, b_vals = _xor_convolve(
-            b_keys, b_vals, q_keys, q_vals, threshold * b_vals.sum()
-        )
-        p_keys, p_vals = _xor_convolve(
-            p_keys, p_vals, q_keys, q_vals, threshold
-        )
-        # L1 distance of the residual error quasi-distribution from the
-        # identity (all weight on the all-zero bitstring)
-        is_zero = p_keys == 0
-        residual = (
-            np.abs(p_vals[~is_zero]).sum()
-            + abs(p_vals[is_zero].sum() - 1)
-        )
-        if residual <= tol:
-            break
+        b = np.zeros(1 << n)
+        np.add.at(b, b_keys.astype(np.int64), b_vals)
+        vals = _fwht(_fwht(b) * q_hat) / (1 << n)
+        keys = np.arange(1 << n)
     else:
-        logger.warning(
-            f' QP readout correction did not converge after {max_iterations}'
-            f' iteration(s): residual error = {residual:.2e} > {tol:.2e}.'
+        keys, vals = _sparse_qp_correction(
+            b_keys, b_vals, p_keys, p_vals, order, threshold, partitions,
+            max_iterations, tol, n,
         )
 
-    keys, vals = b_keys, b_vals
     if clip_to_zero:
         vals = np.clip(vals, 0., None)
     counts = np.rint(vals).astype(np.int64)
+    nonzero = counts != 0
 
     return {
         format(int(k), f'0{n}b'): int(c)
-        for k, c in zip(keys, counts, strict=True) if c != 0
+        for k, c in zip(keys[nonzero], counts[nonzero], strict=True)
     }
 
 
@@ -1208,12 +1170,7 @@ def _qp_inverse(
     # (2 p0 - 1 for k = 1) vanishes or changes sign
     is_zero = p_keys == 0
     p0 = p_vals[is_zero].sum()
-    if p0 <= 0.5:
-        where = f' over indices {block}' if block is not None else ''
-        raise ValueError(
-            f'The all-zero probability{where} ({p0:.3f}) must be greater'
-            ' than 0.5 for the readout inverse to exist!'
-        )
+    _check_p0(p0, block)
 
     # q^(k) is the Neumann series of p^-1 = (1 / p0) (0 + e / p0)^-1
     # truncated after 2k terms. e_vals holds -e / p0: the non-zero error
@@ -1353,4 +1310,295 @@ def _xor_convolve(
         np.concatenate([k for k, _ in chunks]),
         np.concatenate([v for _, v in chunks]),
         threshold
+    )
+
+
+def _sparse_qp_correction(
+    b_keys:         np.ndarray,
+    b_vals:         np.ndarray,
+    p_keys:         np.ndarray,
+    p_vals:         np.ndarray,
+    order:          int,
+    threshold:      float,
+    partitions:     Tuple[Tuple[Tuple[int, ...], ...], ...],
+    max_iterations: int,
+    tol:            float,
+    n:              int,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """QPRC on sparse distributions (see ``qp_readout_correction``).
+
+    Every XOR convolution is evaluated as an outer product over the observed
+    bitstrings, so the cost scales with their number rather than with 2^n.
+
+    Args:
+        b_keys (np.ndarray): integer-encoded measured bitstrings.
+        b_vals (np.ndarray): measured counts.
+        p_keys (np.ndarray): integer-encoded error bitstrings.
+        p_vals (np.ndarray): normalized error probabilities.
+        order (int): order k of the quasi-probabilistic inverse.
+        threshold (float): quasi-probabilities with magnitude less than or
+            equal to this value are discarded.
+        partitions (Tuple[Tuple[Tuple[int, ...], ...], ...]): validated
+            levels of disjoint partitions.
+        max_iterations (int): maximum number of global corrections.
+        tol (float): residual error below which global corrections stop.
+        n (int): bitstring length.
+
+    Returns:
+        Tuple[np.ndarray, np.ndarray]: keys and values of the corrected
+            (quasi-)counts.
+    """
+    for blocks in partitions:
+        # The local inverses act on disjoint bits, so their XOR convolution
+        # is their tensor product: Q = q_S1 q_S2 ... q_Sk
+        Q_keys = np.zeros(1, dtype=p_keys.dtype)
+        Q_vals = np.ones(1)
+        for block in blocks:
+            # Zeroing all bits outside of the block marginalizes p over the
+            # block, while keeping its bitstrings embedded in the full space
+            mask = sum(1 << (n - 1 - i) for i in block)
+            if p_keys.dtype != object:
+                mask = p_keys.dtype.type(mask)
+            m_keys, m_vals = _xor_reduce(p_keys & mask, p_vals)
+            q_keys, q_vals = _qp_inverse(
+                m_keys, m_vals, order, threshold, block
+            )
+            Q_keys, Q_vals = _xor_convolve(
+                Q_keys, Q_vals, q_keys, q_vals, threshold
+            )
+        Q_vals = Q_vals / Q_vals.sum()
+
+        # Apply Q to both the data and the error distribution. The latter
+        # becomes the residual error quasi-distribution p' = Q p, which is
+        # closer to the identity, so that larger partitions can be inverted
+        # next. Negligible counts are dropped to bound the data's support.
+        b_keys, b_vals = _xor_convolve(
+            b_keys, b_vals, Q_keys, Q_vals, threshold * b_vals.sum()
+        )
+        p_keys, p_vals = _xor_convolve(
+            p_keys, p_vals, Q_keys, Q_vals, threshold
+        )
+
+    # Global correction over all qubits. This is repeated on the residual
+    # error quasi-distribution until it sufficiently approximates the
+    # identity, since a single correction can converge slowly if p is far
+    # from the identity (e.g. after correcting over partitions in the
+    # presence of correlated errors).
+    for _ in range(max_iterations):
+        q_keys, q_vals = _qp_inverse(p_keys, p_vals, order, threshold)
+        b_keys, b_vals = _xor_convolve(
+            b_keys, b_vals, q_keys, q_vals, threshold * b_vals.sum()
+        )
+        p_keys, p_vals = _xor_convolve(
+            p_keys, p_vals, q_keys, q_vals, threshold
+        )
+        # L1 distance of the residual error quasi-distribution from the
+        # identity (all weight on the all-zero bitstring)
+        is_zero = p_keys == 0
+        residual = (
+            np.abs(p_vals[~is_zero]).sum()
+            + abs(p_vals[is_zero].sum() - 1)
+        )
+        if residual <= tol:
+            break
+    else:
+        _warn_not_converged(max_iterations, residual, tol)
+
+    return b_keys, b_vals
+
+
+@lru_cache(maxsize=16)
+def _dense_qp_spectrum(
+    p_keys:         Tuple[int, ...],
+    p_vals:         Tuple[float, ...],
+    n:              int,
+    order:          int,
+    partitions:     Tuple[Tuple[Tuple[int, ...], ...], ...],
+    max_iterations: int,
+    tol:            float,
+) -> np.ndarray:
+    """Walsh-Hadamard spectrum of the total QPRC operator.
+
+    XOR convolution is diagonalized by the Walsh-Hadamard transform (WHT),
+    WHT(a * b)[s] = WHT(a)[s] WHT(b)[s], where WHT(a)[s] =
+    sum_x (-1)^(s . x) a(x). The WHT of the error distribution p at s is the
+    readout attenuation of the parity Z_s. Each convolution in
+    ``_sparse_qp_correction`` thus becomes an elementwise product of dense
+    length-2^n spectra, without any truncation of the support, so the
+    product of all partition and global corrections is a single spectrum
+    Q(s). Correcting the data is then b -> WHT^-1(WHT(b) Q).
+
+    The result depends only on the RR characterization and the settings, so
+    it is cached: correcting many circuits with the same characterization
+    computes it once. The returned array is read-only.
+
+    Args:
+        p_keys (Tuple[int, ...]): integer-encoded error bitstrings.
+        p_vals (Tuple[float, ...]): normalized error probabilities.
+        n (int): bitstring length.
+        order (int): order k of the quasi-probabilistic inverse.
+        partitions (Tuple[Tuple[Tuple[int, ...], ...], ...]): validated
+            levels of disjoint partitions.
+        max_iterations (int): maximum number of global corrections.
+        tol (float): residual error below which global corrections stop.
+
+    Returns:
+        np.ndarray: length-2^n spectrum of the total correction.
+
+    Raises:
+        ValueError: if p0 <= 1/2 for any partition or for the global
+            correction.
+    """
+    size = 1 << n
+    idx = np.arange(size)
+    p = np.zeros(size)
+    np.add.at(p, np.array(p_keys, dtype=np.int64), p_vals)
+    p_hat = _fwht(p)
+    q_hat = np.ones(size)
+
+    for blocks in partitions:
+        # The local inverses act on disjoint bits, so the spectrum of their
+        # tensor product is the product of their spectra. The marginal of p
+        # over a block (embedded in the full space) has spectrum p_hat at
+        # s & mask, and all-zero probability p(x & mask = 0).
+        level_hat = np.ones(size)
+        for block in blocks:
+            mask = sum(1 << (n - 1 - i) for i in block)
+            p0 = p[(idx & mask) == 0].sum()
+            _check_p0(p0, block)
+            level_hat *= _qp_inverse_spectrum(p_hat[idx & mask], p0, order)
+        q_hat *= level_hat
+        p_hat = p_hat * level_hat
+        p = _fwht(p_hat) / size
+
+    for _ in range(max_iterations):
+        _check_p0(p[0])
+        step_hat = _qp_inverse_spectrum(p_hat, p[0], order)
+        q_hat *= step_hat
+        p_hat = p_hat * step_hat
+        p = _fwht(p_hat) / size
+        # L1 distance of the residual error quasi-distribution from the
+        # identity (all weight on the all-zero bitstring)
+        residual = np.abs(p[1:]).sum() + abs(p[0] - 1)
+        if residual <= tol:
+            break
+    else:
+        _warn_not_converged(max_iterations, residual, tol)
+
+    q_hat.setflags(write=False)
+    return q_hat
+
+
+def _qp_inverse_spectrum(
+    p_hat: np.ndarray, p0: float, order: int
+) -> np.ndarray:
+    """Walsh-Hadamard spectrum of the order-k quasi-probabilistic inverse.
+
+    The spectral counterpart of ``_qp_inverse``: since -e / p0 has spectrum
+    -(p_hat - p0) / p0, q^(k) = c * sum_{j=0}^{2k-1} (-e / p0)^j has
+    spectrum c * sum_j (-(p_hat - p0) / p0)^j. The normalization c (unit
+    sum) fixes the spectrum to 1 at s = 0, where p_hat = 1.
+
+    Args:
+        p_hat (np.ndarray): spectrum of the (quasi-)probability
+            distribution p.
+        p0 (float): all-zero probability of p.
+        order (int): order k of the inverse.
+
+    Returns:
+        np.ndarray: spectrum of the normalized inverse.
+    """
+    ratio = -(p_hat - p0) / p0
+    ratio_0 = -(1. - p0) / p0
+    series = sum(ratio ** j for j in range(2 * order))
+    return series / sum(ratio_0 ** j for j in range(2 * order))
+
+
+def _fwht(a: np.ndarray) -> np.ndarray:
+    """Unnormalized fast Walsh-Hadamard transform.
+
+    Computes WHT(a)[s] = sum_x (-1)^(s . x) a(x) in O(n 2^n) operations. The
+    transform is its own inverse up to a factor of 1 / 2^n.
+
+    Args:
+        a (np.ndarray): array of length 2^n.
+
+    Returns:
+        np.ndarray: transformed array (a new array; a is unchanged).
+    """
+    size = a.size
+    out = np.asarray(a, dtype=float)
+    h = 1
+    while h < size:
+        out = out.reshape(size // (2 * h), 2, h)
+        out = np.stack(
+            [out[:, 0] + out[:, 1], out[:, 0] - out[:, 1]], axis=1
+        ).reshape(size)
+        h *= 2
+    return out.copy() if out is a else out
+
+
+def _validate_partitions(
+    partitions: Sequence[Sequence[Sequence[int]]], n: int
+) -> Tuple[Tuple[Tuple[int, ...], ...], ...]:
+    """Check that each level of partitions has disjoint, in-range indices.
+
+    Args:
+        partitions (Sequence[Sequence[Sequence[int]]]): levels of
+            partitions of bitstring indices.
+        n (int): bitstring length.
+
+    Returns:
+        Tuple[Tuple[Tuple[int, ...], ...], ...]: the partitions as nested
+            tuples (hashable, for caching).
+
+    Raises:
+        ValueError: if a level's blocks overlap or contain an index outside
+            of [0, n).
+    """
+    validated = []
+    for level in partitions:
+        blocks = tuple(tuple(int(i) for i in block) for block in level)
+        flat = [i for block in blocks for i in block]
+        if len(flat) != len(set(flat)) or not all(0 <= i < n for i in flat):
+            raise ValueError(
+                f'Partition {[*blocks]} must contain disjoint bitstring'
+                f' indices in [0, {n})!'
+            )
+        validated.append(blocks)
+    return tuple(validated)
+
+
+def _check_p0(p0: float, block: Tuple[int] | None = None) -> None:
+    """Raise if the all-zero probability is too small to invert.
+
+    Args:
+        p0 (float): all-zero probability.
+        block (Tuple[int] | None, optional): bitstring indices over which p
+            is defined, used only for error messages. Defaults to None.
+
+    Raises:
+        ValueError: if p0 <= 1/2.
+    """
+    if p0 <= 0.5:
+        where = f' over indices {block}' if block is not None else ''
+        raise ValueError(
+            f'The all-zero probability{where} ({p0:.3f}) must be greater'
+            ' than 0.5 for the readout inverse to exist!'
+        )
+
+
+def _warn_not_converged(
+    max_iterations: int, residual: float, tol: float
+) -> None:
+    """Log that the global QPRC corrections did not converge.
+
+    Args:
+        max_iterations (int): maximum number of global corrections.
+        residual (float): final residual error.
+        tol (float): target residual error.
+    """
+    logger.warning(
+        f' QP readout correction did not converge after {max_iterations}'
+        f' iteration(s): residual error = {residual:.2e} > {tol:.2e}.'
     )

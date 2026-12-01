@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+import qcal.results as results_module
 from qcal.results import (
     PerShotResults,
     Results,
@@ -762,6 +763,111 @@ class TestQPReadoutCorrection:
     def test_inconsistent_bitstring_lengths_raise(self):
         with pytest.raises(ValueError, match='same length'):
             qp_readout_correction({'0': 1, '00': 1}, {'00': 1})
+
+
+def _random_qprc_inputs(n: int, eps: float, corr: float, seed: int):
+    """Sampled RR characterization and data with correlated readout errors.
+
+    Args:
+        n (int): number of bits.
+        eps (float): independent flip probability of each bit.
+        corr (float): probability of a correlated flip of each adjacent
+            pair.
+        seed (int): random seed.
+
+    Returns:
+        tuple: (data, rr_char_results) dictionaries.
+    """
+    rng = np.random.default_rng(seed)
+
+    def errors(shots):
+        flips = rng.random((shots, n)) < eps
+        pair = rng.random((shots, n - 1)) < corr
+        flips[:, :-1] ^= pair
+        flips[:, 1:] ^= pair
+        return flips
+
+    def to_dict(rows):
+        keys = [''.join('1' if b else '0' for b in row) for row in rows]
+        return dict(zip(*np.unique(keys, return_counts=True), strict=True))
+
+    true = rng.random((1000, n)) < 0.5
+    true[:, n // 2:] = true[:, :1]
+    rr = {k: int(v) for k, v in to_dict(errors(2000)).items()}
+    # Scale the data so that integer rounding of the output is negligible
+    data = {
+        k: int(v) * 10**9 for k, v in to_dict(true ^ errors(1000)).items()
+    }
+    return data, rr
+
+
+class TestQPReadoutCorrectionDense:
+    """The dense Walsh-Hadamard path must match the sparse path."""
+
+    @pytest.mark.parametrize('n, eps, corr, order, max_iterations', [
+        (4, 0.02, 0.01, 2, 10),
+        (6, 0.02, 0.01, 1, 1),
+        (6, 0.02, 0.01, 3, 10),
+        (8, 0.10, 0.00, 2, 10),  # p0 < 1/2: default partitions
+        (8, 0.08, 0.02, 1, 3),   # partitions, correlated errors
+    ])
+    def test_matches_sparse_without_threshold(
+        self, monkeypatch, n, eps, corr, order, max_iterations
+    ):
+        data, rr = _random_qprc_inputs(n, eps, corr, seed=n)
+        kwargs = {
+            'order': order, 'max_iterations': max_iterations,
+            'threshold': 0., 'clip_to_zero': False,
+        }
+        dense = qp_readout_correction(data, rr, **kwargs)
+        monkeypatch.setattr(results_module, '_DENSE_MAX_BITS', 0)
+        sparse = qp_readout_correction(data, rr, **kwargs)
+        for k in set(dense) | set(sparse):
+            assert dense.get(k, 0) == pytest.approx(
+                sparse.get(k, 0), abs=1e-6 * 10**9
+            )
+
+    def test_explicit_partitions_match_sparse(self, monkeypatch):
+        data, rr = _random_qprc_inputs(6, 0.05, 0.02, seed=0)
+        kwargs = {
+            'partitions': [[(0, 1), (2, 3), (4, 5)], [(0, 1, 2, 3), (4, 5)]],
+            'threshold': 0., 'clip_to_zero': False,
+        }
+        dense = qp_readout_correction(data, rr, **kwargs)
+        monkeypatch.setattr(results_module, '_DENSE_MAX_BITS', 0)
+        sparse = qp_readout_correction(data, rr, **kwargs)
+        for k in set(dense) | set(sparse):
+            assert dense.get(k, 0) == pytest.approx(
+                sparse.get(k, 0), abs=1e-6 * 10**9
+            )
+
+    def test_correction_is_cached(self):
+        data, rr = _random_qprc_inputs(5, 0.02, 0.01, seed=1)
+        results_module._dense_qp_spectrum.cache_clear()
+        first = qp_readout_correction(data, rr)
+        second = qp_readout_correction(dict(data), dict(rr))
+        info = results_module._dense_qp_spectrum.cache_info()
+        assert (info.hits, info.misses) == (1, 1)
+        assert first == second
+        qp_readout_correction(data, rr, order=1)
+        assert results_module._dense_qp_spectrum.cache_info().misses == 2
+
+    def test_non_convergence_warns(self, caplog):
+        p = _independent_error_dist([0.2, 0.2, 0.2])
+        qp_readout_correction(
+            _xor_shift(p, '101'), p, order=1, max_iterations=1, tol=0.
+        )
+        assert 'did not converge' in caplog.text
+
+    def test_low_all_zero_probability_raises(self):
+        p = _independent_error_dist([0.3, 0.3])
+        with pytest.raises(ValueError, match='greater than 0.5'):
+            qp_readout_correction(_xor_shift(p, '11'), p, partitions=[])
+        with pytest.raises(ValueError, match=r'over indices \(0,\)'):
+            qp_readout_correction(
+                _xor_shift(p, '11'), _independent_error_dist([0.6, 0.1]),
+                partitions=[[(0,), (1,)]],
+            )
 
 
 class TestApplyQPReadoutCorrection:
