@@ -9,7 +9,7 @@ import itertools
 import logging
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from functools import lru_cache, reduce
+from functools import lru_cache
 from typing import Dict, List, Sequence, Tuple
 
 import numpy as np
@@ -849,39 +849,46 @@ def readout_correction(results: Results, confusion_matrix: DataFrame) -> Dict:
         )
         return results.dict
 
-    else:
-        # Tensor product of confusion matricies
-        cmat_inv = reduce(np.kron,
-            [np.linalg.inv(cmat) for cmat in cmats]
-        ).astype(float)
+    # The levels of each qudit come from its own confusion matrix, not the
+    # results, which may not contain every level (e.g. if only 0s were
+    # measured)
+    dims = [cmat.shape[0] for cmat in cmats]
+    measured = dict(results.probabilities.astype(float))
+    if any(
+        int(level) >= dim
+        for state in measured for level, dim in zip(state, dims, strict=True)
+    ):
+        logger.warning(
+            ' Some measured states contain levels outside of the'
+            ' confusion matrices. No readout correction will be'
+            ' performed!'
+        )
+        return results.dict
 
-        # Generate all possible dit strings, in the same order as the
-        # Kronecker product. The levels of each qudit come from its own
-        # confusion matrix, not the results, which may not contain every
-        # level (e.g. if only 0s were measured).
-        dtstrs = [
-            ''.join(i) for i in itertools.product(
-                *[[str(j) for j in range(cmat.shape[0])] for cmat in cmats]
-            )
-        ]
+    # Probability distribution over all possible dit strings, stored as an
+    # n-dimensional array with one axis per qudit
+    probs = np.zeros(dims)
+    for state, prob in measured.items():
+        probs[tuple(int(level) for level in state)] = prob
 
-        # Probability distribution over all possible dit strings
-        measured = dict(results.probabilities.astype(float))
-        if not measured.keys() <= set(dtstrs):
-            logger.warning(
-                ' Some measured states contain levels outside of the'
-                ' confusion matrices. No readout correction will be'
-                ' performed!'
-            )
-            return results.dict
-        probs = np.array([measured.get(s, 0.0) for s in dtstrs])
+    # The inverse of the full confusion matrix is the tensor product of the
+    # local inverses, so it can be applied one qudit at a time, contracting
+    # each local inverse with its own axis. This is equivalent to
+    # multiplying by the Kronecker product of the local inverses, but costs
+    # O(n d^n) instead of O(d^2n) time and memory.
+    for i, cmat in enumerate(cmats):
+        probs = np.moveaxis(
+            np.tensordot(probs, np.linalg.inv(cmat), axes=([i], [0])), -1, i
+        )
 
-        # Perform the readout correction
-        corr_probs = np.rint(probs @ cmat_inv * results.n_shots).astype(int)
-
-        corrected_results = dict(zip(dtstrs, corr_probs, strict=False))
-
-    return corrected_results
+    # Dit strings in the same (row-major) order as the flattened array
+    dtstrs = (
+        ''.join(s) for s in itertools.product(
+            *[[str(j) for j in range(dim)] for dim in dims]
+        )
+    )
+    corr_counts = np.rint(probs.ravel() * results.n_shots).astype(int)
+    return dict(zip(dtstrs, corr_counts.tolist(), strict=True))
 
 
 def qp_readout_correction(

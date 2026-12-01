@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Confusion-matrix readout correction (`readout_correction`,
+  `Results.apply_readout_correction`, and `Results(...,
+  confusion_matrix=...)`) applies each qubit's inverse confusion matrix
+  one qubit at a time instead of building the full tensor-product inverse.
+  This reduces the cost from O(d^2n) to O(n d^n) time and memory, so
+  results with ~20 qubits can now be corrected in under a second. Corrected
+  counts are unchanged.
 - Quasi-probabilistic readout correction (`qp_readout_correction`,
   `Results.apply_qp_readout_correction`, `Results(...,
   rr_char_results=...)`, and the QPU's `rcorr_rr_results`) is much faster
