@@ -25,6 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   out of memory.
 - `readout_correction` accepts a dictionary of bitstring -> count as well
   as a `Results` object, like `qp_readout_correction`.
+- `ClassificationManager.merge(*managers)` and `cm1 + cm2` combine
+  classification managers for different qubits into a single manager
+  (e.g., to use classifiers calibrated in separate readout calibrations
+  together). The classifiers are copied, so the original managers are not
+  modified. Merging raises a `ValueError` if a qubit appears in more than
+  one manager or if the managers have different `n_levels`.
 
 ### Changed
 
