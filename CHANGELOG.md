@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Gate.is_identity`: whether a gate is the identity, up to global phase.
+  Non-unitary operations (measurements, reset) are never the identity.
+
 ### Changed
 
 ### Deprecated

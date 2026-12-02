@@ -11,8 +11,29 @@ from sympy import Matrix
 
 
 class Gate:
+    """Base class for gates, defined by their matrix.
 
-    __slots__ = ['_matrix', '_matrix_key_cache', '_properties', '_unitary']
+    Every concrete gate (single/two-qubit, single/two-qutrit) subclasses
+    this class. A generic ``Gate`` can also be built directly from any
+    matrix, e.g. when merging gates.
+
+    Example:
+        >>> import numpy as np
+        >>> from qcal.gates.gate import Gate
+        >>> gate = Gate(np.array([[0, 1], [1, 0]]), 0)
+        >>> gate.qubits
+        (0,)
+        >>> gate.dim
+        2
+        >>> gate.name
+        'Gate'
+        >>> Gate(np.eye(4), (0, 1)).is_multi_qubit
+        True
+        >>> Gate(np.eye(3), 0).is_single_qubit  # a qutrit gate
+        False
+    """
+
+    __slots__= ['_matrix', '_matrix_key_cache', '_properties', '_unitary']
 
     def __init__(self,
         matrix: NDArray,
@@ -77,6 +98,16 @@ class Gate:
         (e.g. from ``merge_gates``), which all share the name ``'Gate'``
         and empty params regardless of the unitary they implement.
 
+        Example:
+            >>> import numpy as np
+            >>> from qcal.gates.gate import Gate
+            >>> Gate(np.eye(2), 0) == Gate(np.eye(2), 0)
+            True
+            >>> Gate(np.eye(2), 0) == Gate(np.diag([1, -1]), 0)
+            False
+            >>> Gate(np.eye(2), 0) == Gate(np.eye(2), 1)
+            False
+
         Args:
             other (object): object to compare against.
 
@@ -98,6 +129,14 @@ class Gate:
 
     def __hash__(self) -> int:
         """Hash the gate by its name, qubits, subspace, and matrix.
+
+        Example:
+            >>> import numpy as np
+            >>> from qcal.gates.gate import Gate
+            >>> len({Gate(np.eye(2), 0), Gate(np.eye(2), 0)})
+            1
+            >>> len({Gate(np.eye(2), 0), Gate(np.diag([1, -1]), 0)})
+            2
 
         Returns:
             int: hash of the gate.
@@ -195,6 +234,36 @@ class Gate:
         return len(self.qudits) > 1
 
     @property
+    def is_identity(self) -> bool:
+        """Whether or not the gate is the identity, up to global phase.
+
+        This is determined from the gate's ideal matrix. Non-unitary
+        operations (measurements, reset) are never the identity.
+
+        Example:
+            >>> import numpy as np
+            >>> from qcal.gates.gate import Gate
+            >>> from qcal.gates.single_qubit import Meas, X
+            >>> Gate(1j * np.eye(2), 0).is_identity
+            True
+            >>> X(0).is_identity
+            False
+            >>> Meas(0).is_identity
+            False
+
+        Returns:
+            bool: identity or not.
+        """
+        if self.unitary is None:
+            return False
+        matrix = np.asarray(self._matrix)
+        phase = matrix[0, 0]
+        return bool(
+            np.isclose(abs(phase), 1.0)
+            and np.allclose(matrix, phase * np.eye(len(matrix)))
+        )
+
+    @property
     def is_measurement(self) -> bool:
         """Whether or not gate is a measurement operation.
 
@@ -227,7 +296,37 @@ class Gate:
 
         For 2×2 gates with ``subspace='EF'``, the matrix is embedded
         into the |1⟩–|2⟩ block of a 3×3 qutrit space. All other
-        gates are returned as-is.
+        gates are returned as-is::
+
+            2x2 matrix         3x3 unitary (subspace='EF')
+
+                                     |0>  |1>  |2>
+            [ a  b ]           |0> [  1    0    0 ]
+            [ c  d ]    -->    |1> [  0    a    b ]
+                               |2> [  0    c    d ]
+
+        A measured unitary set via the setter replaces the ideal one here
+        (and is embedded in the same way), while ``matrix`` keeps the
+        ideal matrix.
+
+        Example:
+            >>> import numpy as np
+            >>> from qcal.gates.single_qubit import X
+            >>> X(0).unitary.real
+            array([[0., 1.],
+                   [1., 0.]])
+            >>> X(0, subspace='EF').unitary.real
+            array([[1., 0., 0.],
+                   [0., 0., 1.],
+                   [0., 1., 0.]])
+            >>> gate = X(0)
+            >>> gate.unitary = 0.99 * gate.matrix
+            >>> gate.unitary.real
+            array([[0.  , 0.99],
+                   [0.99, 0.  ]])
+            >>> gate.matrix.real
+            array([[0., 1.],
+                   [1., 0.]])
 
         Returns:
             NDArray: numpy array of the unitary matrix, or None for

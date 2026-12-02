@@ -79,6 +79,24 @@ class TestIsMeasurement:
         assert Gate(I2, 0).is_measurement is False
 
 
+class TestIsIdentity:
+
+    def test_identity(self):
+        assert Gate(I2, 0).is_identity is True
+        assert Gate(np.eye(4, dtype=complex), (0, 1)).is_identity is True
+
+    def test_identity_up_to_global_phase(self):
+        assert Gate(1j * I2, 0).is_identity is True
+
+    def test_non_identity(self):
+        assert Gate(X2, 0).is_identity is False
+        assert Gate(np.diag([1, -1]).astype(complex), 0).is_identity is False
+
+    def test_non_unitary_operation_is_not_identity(self):
+        from qcal.gates.single_qubit import Meas
+        assert Meas(0).is_identity is False
+
+
 class TestUnitary:
 
     def test_ge_subspace_returns_matrix_unchanged(self):
