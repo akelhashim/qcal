@@ -136,7 +136,9 @@ class TestExpectationValue:
         rng = np.random.default_rng(0)
         states = [''.join(b) for b in itertools.product('01', repeat=3)]
         results = Results(
-            dict(zip(states, rng.integers(1, 100, len(states)).tolist()))
+            dict(zip(
+                states, rng.integers(1, 100, len(states)).tolist(), strict=False
+            ))
         )
         for idx in [0, 1, 2, (0, 1), (0, 2), (1, 2), (0, 1, 2), (2, 0)]:
             assert results.expectation_value(idx) == pytest.approx(
@@ -533,11 +535,135 @@ class TestMultiQubitReadoutCorrection:
         cmat = _multi_qubit_cmat({0: C0, 1: C1})
         assert readout_correction(results, cmat) is results.dict
 
+    @pytest.mark.parametrize('method', ['dense', 'm3'])
+    def test_dict_input_matches_results_input(self, method):
+        cmat = _multi_qubit_cmat({0: C0, 1: C1})
+        counts = _measured_counts('01', 10000)
+        assert readout_correction(counts, cmat, method=method) == (
+            readout_correction(Results(counts), cmat, method=method)
+        )
+
+    def test_mismatched_cmat_returns_dict_input_unchanged(self):
+        counts = {'000': 10, '111': 10}
+        cmat = _multi_qubit_cmat({0: C0, 1: C1})
+        assert readout_correction(counts, cmat) is counts
+
+    def test_empty_results_raise(self):
+        with pytest.raises(ValueError, match='empty'):
+            readout_correction({}, _single_qubit_cmat(C0))
+
     def test_level_outside_cmat_returns_input_unchanged(self):
         # A leaked '2' outcome cannot be corrected by 2x2 matrices.
         results = Results({'00': 10, '21': 10})
         cmat = _multi_qubit_cmat({0: C0, 1: C1})
         assert readout_correction(results, cmat) is results.dict
+
+
+def _qudit_cmat(cmats: list) -> pd.DataFrame:
+    """Confusion matrix of several qudits in the ReadoutFidelity format.
+
+    Args:
+        cmats (list): dxd row-stochastic confusion matrix of each qudit.
+
+    Returns:
+        pd.DataFrame: confusion matrix with (Qq, 'Meas State', level)
+            columns.
+    """
+    d = cmats[0].shape[0]
+    columns = pd.MultiIndex.from_tuples([
+        (f'Q{q}', 'Meas State', level)
+        for q in range(len(cmats)) for level in range(d)
+    ])
+    return pd.DataFrame(np.hstack(cmats), columns=columns)
+
+
+class TestM3ReadoutCorrection:
+
+    @pytest.mark.parametrize('n, d', [(3, 2), (2, 3)])
+    def test_matches_dense_when_every_state_is_measured(self, n, d):
+        # With every dit string measured and no truncation, M3 solves the
+        # full linear system exactly
+        rng = np.random.default_rng(0)
+        cmats = []
+        for _ in range(n):
+            cmat = np.eye(d) + rng.uniform(0, 0.1, (d, d))
+            cmats.append(cmat / cmat.sum(axis=1, keepdims=True))
+        states = [
+            ''.join(s) for s in itertools.product(
+                *[[str(i) for i in range(d)]] * n
+            )
+        ]
+        results = Results(dict(zip(
+            states, rng.integers(1, 1000, len(states)).tolist(), strict=True
+        )))
+        cmat = _qudit_cmat(cmats)
+        dense = readout_correction(results, cmat, method='dense')
+        m3 = readout_correction(results, cmat, method='m3', distance=None)
+        assert m3 == dense
+
+    @pytest.mark.parametrize('true_state', ['00', '01', '10', '11'])
+    def test_recovers_prepared_basis_state(self, true_state):
+        cmat = _multi_qubit_cmat({0: C0, 1: C1})
+        results = Results(_measured_counts(true_state, 10000))
+        corrected = readout_correction(results, cmat, method='m3')
+        for state, count in corrected.items():
+            expected = 10000 if state == true_state else 0
+            assert count == pytest.approx(expected, abs=1)
+
+    def test_only_measured_states_are_returned(self):
+        results = Results({'00': 900, '01': 100})
+        cmat = _multi_qubit_cmat({0: C0, 1: C1})
+        corrected = readout_correction(results, cmat, method='m3')
+        assert set(corrected) == {'00', '01'}
+
+    def test_distance_truncation_ignores_distant_states(self):
+        # '00' and '11' differ in 2 bits, so with distance=1 the reduced
+        # confusion matrix is diagonal and the counts are unchanged
+        results = Results({'00': 600, '11': 400})
+        cmat = _multi_qubit_cmat({0: C0, 1: C1})
+        corrected = readout_correction(
+            results, cmat, method='m3', distance=1
+        )
+        assert corrected == {'00': 600, '11': 400}
+
+    def test_auto_uses_dense_for_few_qubits(self):
+        results = Results({'00': 900, '01': 100})
+        cmat = _multi_qubit_cmat({0: C0, 1: C1})
+        assert set(readout_correction(results, cmat)) == {
+            '00', '01', '10', '11'
+        }
+
+    def test_auto_uses_m3_for_many_qubits(self, monkeypatch):
+        monkeypatch.setattr(results_module, '_DENSE_MAX_BITS', 1)
+        results = Results({'00': 900, '01': 100})
+        cmat = _multi_qubit_cmat({0: C0, 1: C1})
+        assert set(readout_correction(results, cmat)) == {'00', '01'}
+
+    def test_apply_readout_correction_passes_method(self):
+        results = Results({'00': 900, '01': 100})
+        cmat = _multi_qubit_cmat({0: C0, 1: C1})
+        results.apply_readout_correction(cmat, method='m3')
+        assert set(results.dict) == {'00', '01'}
+        assert results.confusion_matrix is cmat
+
+    def test_invalid_method_raises(self):
+        results = Results({'0': 10})
+        with pytest.raises(ValueError, match='method'):
+            readout_correction(results, _single_qubit_cmat(C0), method='x')
+
+    def test_negative_distance_raises(self):
+        results = Results({'0': 10})
+        with pytest.raises(ValueError, match='distance'):
+            readout_correction(results, _single_qubit_cmat(C0), distance=-1)
+
+    @pytest.mark.parametrize('n, d', [(5, 2), (70, 2), (130, 3)])
+    def test_hamming_distances_match_naive(self, n, d):
+        rng = np.random.default_rng(1)
+        dits = rng.integers(0, d, (20, n))
+        packed = results_module._pack_dits(dits, d)
+        distances = results_module._hamming_distances(packed, packed)
+        naive = (dits[:, None, :] != dits[None, :, :]).sum(axis=-1)
+        np.testing.assert_array_equal(distances, naive)
 
 
 class TestApplyReadoutCorrection:
@@ -1089,3 +1215,12 @@ class TestCircuitPerShotResults:
         per_shot = PerShotResults.from_cycles(_qec_cycles())
         bell_circuit.per_shot_results = per_shot
         assert bell_circuit.per_shot_results is per_shot
+
+
+def test_docstring_examples():
+    # Keep the examples in the docstrings of qcal.results correct
+    import doctest
+
+    failures, attempted = doctest.testmod(results_module)
+    assert attempted > 0
+    assert failures == 0

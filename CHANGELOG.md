@@ -11,6 +11,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Matrix-free measurement mitigation (M3) for confusion-matrix readout
+  correction. `readout_correction` and `Results.apply_readout_correction`
+  take a new `method` argument (`'auto'`, `'dense'`, or `'m3'`). M3 only
+  corrects over the measured bitstrings, so its cost scales with the number
+  of distinct measured bitstrings rather than 2^n, and it can correct
+  results with 100+ qubits. It is approximate: it assigns no weight to
+  bitstrings that were never measured. `distance` (default 3) limits the
+  correction to bitstrings that differ in at most that many bits, and
+  `tol` sets the tolerance of the linear solver. The default `'auto'`
+  uses the exact dense correction for up to 20 qubits (2^20 possible
+  bitstrings) and M3 above that, where the dense correction previously ran
+  out of memory.
+- `readout_correction` accepts a dictionary of bitstring -> count as well
+  as a `Results` object, like `qp_readout_correction`.
+
 ### Changed
 
 - Confusion-matrix readout correction (`readout_correction`,
