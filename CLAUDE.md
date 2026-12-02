@@ -14,6 +14,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - Always include types in docstrings, e.g. `name (type): description` for
   `Args` and `Attributes` (including dataclass fields), and `type:
   description` for `Returns`.
+- Include examples in the docstrings of public functions/classes and of
+  non-obvious internal helpers (e.g. bit manipulation, index conventions,
+  or other mechanics that are hard to follow from the code alone), showing
+  how they work and what they return. Trivial helpers don't need them.
+  Put examples in a Google style `Example:` section placed before `Args`.
+  Write them as `>>>` doctests that actually pass, with output that does
+  not depend on the machine (e.g. shapes and results rather than raw
+  memory layouts). Where a picture explains the mechanics better (e.g. a
+  bit layout or a worked step), add a small `::` text diagram.
 - Internal helper functions in a module should be placed at the
   bottom of the file, after the public-facing functions/classes that
   use them.

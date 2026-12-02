@@ -953,7 +953,7 @@ class TestCBReadoutCorrection:
             for fit in fits.values()
         ]
         assert amplitudes
-        assert np.allclose(amplitudes, 1.0, atol=0.05)
+        assert np.allclose(amplitudes, 1.0, atol=0.08)
 
     def test_pauli_fidelities_are_unchanged(self, cb):
         corrected = dict(cb.pauli_fidelities['interleaved'])

@@ -11,13 +11,72 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Matrix-free measurement mitigation (M3) for confusion-matrix readout
+  correction. `readout_correction` and `Results.apply_readout_correction`
+  take a new `method` argument (`'auto'`, `'dense'`, or `'m3'`). M3 only
+  corrects over the measured bitstrings, so its cost scales with the number
+  of distinct measured bitstrings rather than 2^n, and it can correct
+  results with 100+ qubits. It is approximate: it assigns no weight to
+  bitstrings that were never measured. `distance` (default 3) limits the
+  correction to bitstrings that differ in at most that many bits, and
+  `tol` sets the tolerance of the linear solver. The default `'auto'`
+  uses the exact dense correction for up to 20 qubits (2^20 possible
+  bitstrings) and M3 above that, where the dense correction previously ran
+  out of memory.
+- `readout_correction` accepts a dictionary of bitstring -> count as well
+  as a `Results` object, like `qp_readout_correction`.
+- `ClassificationManager.merge(*managers)` and `cm1 + cm2` combine
+  classification managers for different qubits into a single manager
+  (e.g., to use classifiers calibrated in separate readout calibrations
+  together). The classifiers are copied, so the original managers are not
+  modified. Merging raises a `ValueError` if a qubit appears in more than
+  one manager or if the managers have different `n_levels`.
+
 ### Changed
+
+- Confusion-matrix readout correction (`readout_correction`,
+  `Results.apply_readout_correction`, and `Results(...,
+  confusion_matrix=...)`) applies each qubit's inverse confusion matrix
+  one qubit at a time instead of building the full tensor-product inverse.
+  This reduces the cost from O(d^2n) to O(n d^n) time and memory, so
+  results with ~20 qubits can now be corrected in under a second. Corrected
+  counts are unchanged.
+- Quasi-probabilistic readout correction (`qp_readout_correction`,
+  `Results.apply_qp_readout_correction`, `Results(...,
+  rr_char_results=...)`, and the QPU's `rcorr_rr_results`) is much faster
+  for up to 20 qubits. The correction is computed with Walsh-Hadamard transforms and is cached, so correcting many circuits with the same RR characterization computes it once. Results are unchanged, except that `threshold` is no longer
+  used for up to 20 qubits (no quasi-probabilities are discarded), which
+  can change corrected counts by a negligible amount. The non-convergence
+  warning is logged once per RR characterization rather than per circuit.
+  Bitstrings longer than 20 bits use the previous sparse algorithm.
+- The saved matplotlib CB Pauli-decay figures (`CB_decays*.png/pdf/svg`)
+  now place the legend outside the axes. Pauli strings longer than 9
+  characters are abbreviated (e.g. `XYI...ZXY`), and when there are more
+  decays than fit beside the plot (18 by default) the legend lists only
+  the first and last half, separated by `⋮ (N more)`. Axis labels are
+  15 pt, tick labels 12 pt, and legend text 10 pt. Long Pauli strings are likewise
+  abbreviated in the
+  x-axis labels of the saved `CB_infidelities*` figures. The interactive
+  Plotly figures are unchanged.
 
 ### Deprecated
 
 ### Removed
 
+- The RPE `summary` table no longer includes the `<angle> Error (rad.)`
+  columns; angle errors are reported in degrees only. Radian values are
+  still available from `trusted_error_est`.
+
 ### Fixed
+
+- CB Pauli decay fits are now weighted by the per-depth standard error
+  of the mean over randomizations, and the fitted Pauli fidelity
+  uncertainties are taken from those standard errors rather than from
+  the fit residuals. Previously the uncertainties on Pauli fidelities,
+  process fidelity/infidelity, and subsystem infidelities were
+  underestimated with few circuit depths, and were zero with exactly
+  two depths. If any depth has only one randomization, the fit falls
+  back to the previous unweighted behavior and logs a warning.
 
 ### Security
 

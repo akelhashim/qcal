@@ -64,6 +64,82 @@ class TestFit:
         assert cm[0].is_fitted is True
 
 
+class TestMerge:
+
+    def test_merge_combines_qubits_and_fitted_models(self):
+        cm1 = ClassificationManager(qubits=(0, 1))
+        cm2 = ClassificationManager(qubits=(2,))
+        X = _two_cluster_data()
+        cm1.fit(0, X)
+        cm2.fit(2, X)
+
+        merged = ClassificationManager.merge(cm1, cm2)
+
+        assert merged._qubits == (0, 1, 2)
+        assert set(merged.model.keys()) == {0, 1, 2}
+        assert merged[0].is_fitted and merged[2].is_fitted
+        np.testing.assert_array_equal(
+            merged.predict(2, X), cm2.predict(2, X)
+        )
+
+    def test_add_operator_matches_merge(self):
+        cm1 = ClassificationManager(qubits=(0,))
+        cm2 = ClassificationManager(qubits=(1,))
+
+        merged = cm1 + cm2
+
+        assert isinstance(merged, ClassificationManager)
+        assert merged._qubits == (0, 1)
+
+    def test_merge_three_managers(self):
+        cms = [ClassificationManager(qubits=(q,)) for q in range(3)]
+
+        merged = ClassificationManager.merge(*cms)
+
+        assert merged._qubits == (0, 1, 2)
+
+    def test_merged_models_are_independent_copies(self):
+        cm1 = ClassificationManager(qubits=(0,))
+        cm2 = ClassificationManager(qubits=(1,))
+
+        merged = cm1 + cm2
+        merged.fit(0, _two_cluster_data())
+
+        assert merged[0] is not cm1[0]
+        assert not cm1[0].is_fitted
+
+    def test_merge_preserves_n_levels(self):
+        cm1 = ClassificationManager(qubits=(0,), n_levels=3)
+        cm2 = ClassificationManager(qubits=(1,), n_levels=3)
+
+        merged = cm1 + cm2
+
+        assert merged._n_levels == 3
+        assert merged[1].n_components == 3
+
+    def test_overlapping_qubits_raise(self):
+        cm1 = ClassificationManager(qubits=(0, 1))
+        cm2 = ClassificationManager(qubits=(1, 2))
+
+        with pytest.raises(ValueError, match=r'\[1\]'):
+            cm1 + cm2
+
+    def test_mismatched_n_levels_raise(self):
+        cm1 = ClassificationManager(qubits=(0,), n_levels=2)
+        cm2 = ClassificationManager(qubits=(1,), n_levels=3)
+
+        with pytest.raises(ValueError, match='n_levels'):
+            cm1 + cm2
+
+    def test_merge_with_no_managers_raises(self):
+        with pytest.raises(ValueError):
+            ClassificationManager.merge()
+
+    def test_add_non_manager_raises_type_error(self):
+        with pytest.raises(TypeError):
+            ClassificationManager(qubits=(0,)) + 1
+
+
 class TestPredict:
 
     def test_predict_returns_labels_for_each_sample(self):
