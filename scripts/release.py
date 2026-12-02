@@ -22,6 +22,7 @@ Use ``--dry-run`` to preview changes as unified diffs.
 import argparse
 import datetime as _dt
 import difflib
+import os
 import pathlib
 import re
 import sys
@@ -320,52 +321,76 @@ def _bump_minor_version(version: str) -> str:
 
 
 def _bump_major_version(version: str) -> str:
-    """Bump the major component, with a 0.x guard.
-
-    While in 0.x, breaking changes bump the minor component rather than
-    jumping to 1.0.0. Reaching 1.0.0 must be an explicit decision (pass the
-    version manually). Once on 1.x or later, breaking changes bump the major
-    component normally.
-    """
-    maj, min_, _ = _parse_version(version)
-    if maj == 0:
-        return f"0.{min_ + 1}.0"
+    maj, _, _ = _parse_version(version)
     return f"{maj + 1}.0.0"
+
+
+def _unreleased_subsections(changelog_text: str) -> Dict[str, List[str]]:
+    """Return the ``[Unreleased]`` subsections that have content."""
+    lines = changelog_text.splitlines(keepends=True)
+    unreleased_start, unreleased_end = _find_unreleased_block(lines)
+    unreleased_body = lines[unreleased_start + 1 : unreleased_end]
+    _, subsection_content = _split_subsections(unreleased_body)
+    return {
+        title: content
+        for title, content in subsection_content.items()
+        if _is_subsection_content_nonempty(content)
+    }
 
 
 def _infer_bump_type(changelog_text: str) -> str:
     """Infer semver bump type from non-empty [Unreleased] subsections.
 
+    ``### Breaking`` is the single source of truth for major bumps: anything
+    that forces users to change their code must be listed there, even if it
+    is also described under ``### Removed`` or ``### Changed``.
+
     Returns 'major', 'minor', or 'patch' according to these rules:
-    - major: ### Removed has content, or any subsection whose title contains
-      'BREAKING', or any bullet line containing 'BREAKING CHANGE'
-    - minor: ### Added, ### Changed, or ### Deprecated has content (introducing
-      a deprecation is an observable behavior change, not a bugfix)
+    - major: any subsection whose title contains 'BREAKING' has content, or
+      any bullet line contains 'BREAKING CHANGE'
+    - minor: ### Added, ### Changed, ### Deprecated, or ### Removed has
+      content
     - patch: otherwise (### Fixed, ### Security, etc.)
-
-    Note: When the current version is 0.x, ``_bump_major_version`` downgrades
-    a 'major' result into a minor bump so the project stays in 0.x until a
-    1.0.0 is explicitly requested.
     """
-    lines = changelog_text.splitlines(keepends=True)
-    unreleased_start, unreleased_end = _find_unreleased_block(lines)
-    unreleased_body = lines[unreleased_start + 1 : unreleased_end]
-    _, subsection_content = _split_subsections(unreleased_body)
+    subsections = _unreleased_subsections(changelog_text)
 
-    for title, content in subsection_content.items():
-        if not _is_subsection_content_nonempty(content):
-            continue
-        if title == "Removed" or "BREAKING" in title.upper():
+    for title, content in subsections.items():
+        if "BREAKING" in title.upper():
             return "major"
         for line in content:
-            if line.strip() and "BREAKING CHANGE" in line.upper():
+            if "BREAKING CHANGE" in line.upper():
                 return "major"
 
-    for title in ("Added", "Changed", "Deprecated"):
-        if _is_subsection_content_nonempty(subsection_content.get(title, [])):
+    for title in ("Added", "Changed", "Deprecated", "Removed"):
+        if title in subsections:
             return "minor"
 
     return "patch"
+
+
+def _removed_without_breaking_warning(changelog_text: str) -> Optional[str]:
+    """Return a warning if ``Removed`` has entries but no breaking change.
+
+    Removing public API is usually breaking, so this flags the case where a
+    removal may have been left out of ``### Breaking`` by mistake.
+    """
+    if _infer_bump_type(changelog_text) == "major":
+        return None
+    if "Removed" not in _unreleased_subsections(changelog_text):
+        return None
+    return (
+        "[Unreleased] has entries under 'Removed' but none under "
+        "'Breaking'; releasing as a non-major version. If a removal breaks "
+        "user code, add it to '### Breaking'."
+    )
+
+
+def _warn(message: str) -> None:
+    """Write a warning to stderr, as an annotation on GitHub Actions."""
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        sys.stderr.write(f"::warning title=Release::{message}\n")
+    else:
+        sys.stderr.write(f"warning: {message}\n")
 
 
 def release(
@@ -507,6 +532,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         version = args.version
         if version is None:
+            warning = _removed_without_breaking_warning(old_changelog)
+            if warning:
+                _warn(warning)
             current_version = _extract_current_version_from_init(old_init)
             bump_type = _infer_bump_type(old_changelog)
             if bump_type == "major":

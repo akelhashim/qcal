@@ -36,6 +36,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Write entries for users of qcal: describe the public API and behavior,
   not internal refactors, formatting, or test-only changes.
+- Anything that forces users to change their code (removed or renamed
+  public API, changed signatures, changed return values or output
+  columns) must be listed under `Breaking`, even if it is also described
+  under `Removed` or `Changed`. `Breaking` is the only heading that
+  triggers a major version bump in `scripts/release.py`; `Removed` alone
+  is a minor bump.
 
 ## Commands
 
