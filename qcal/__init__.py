@@ -1,6 +1,6 @@
 """Quantum Calibration (qcal) package."""
 
-__version__ = "7.0.1"
+__version__ = "8.0.0"
 
 from qcal.circuit import *
 from qcal.compilation.compiler import Compiler

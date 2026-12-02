@@ -11,6 +11,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+### Changed
+
+### Deprecated
+
+### Removed
+
+### Fixed
+
+### Security
+
+## [8.0.0] - 2026-12-02
+
+### Added
+
 - Matrix-free measurement mitigation (M3) for confusion-matrix readout
   correction. `readout_correction` and `Results.apply_readout_correction`
   take a new `method` argument (`'auto'`, `'dense'`, or `'m3'`). M3 only
@@ -59,8 +73,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   x-axis labels of the saved `CB_infidelities*` figures. The interactive
   Plotly figures are unchanged.
 
-### Deprecated
-
 ### Removed
 
 - The RPE `summary` table no longer includes the `<angle> Error (rad.)`
@@ -77,8 +89,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   underestimated with few circuit depths, and were zero with exactly
   two depths. If any depth has only one randomization, the fit falls
   back to the previous unweighted behavior and logs a warning.
-
-### Security
 
 ## [7.0.1] - 2026-11-23
 
@@ -680,7 +690,8 @@ post-processing
 - Single- and two-qubit benchmarking methods
 - Advanced compilation tools
 
-[Unreleased]: https://github.com/akelhashim/qcal/compare/v7.0.1...HEAD
+[Unreleased]: https://github.com/akelhashim/qcal/compare/v8.0.0...HEAD
+[8.0.0]: https://github.com/akelhashim/qcal/releases/tag/v8.0.0
 [7.0.1]: https://github.com/akelhashim/qcal/releases/tag/v7.0.1
 [7.0.0]: https://github.com/akelhashim/qcal/releases/tag/v7.0.0
 [6.0.0]: https://github.com/akelhashim/qcal/releases/tag/v6.0.0
