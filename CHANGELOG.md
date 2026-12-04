@@ -37,7 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with rows indexed by ('Mode', 'Gate'), plus an outer 'Qubits' level
   for `SimultaneousGST`. `plot()` displays it before the PTM plots,
   whose subplot titles now show only the gate name instead of its
-  process infidelity and diamond norm.
+  process infidelity and diamond norm. With `Settings.save_data`, it is
+  saved as `summary.csv`, with a `Value` and an `Error` column per
+  metric.
 - `CB` uses the mid-circuit measurement (MCM) outcomes when benchmarking a
   cycle that contains MCMs, if the backend reports per-shot results for
   every circuit (`circuit.per_shot_results`, e.g. with
@@ -74,6 +76,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 
 ### Fixed
+
+- GST with `Settings.save_data` no longer crashes when pyGSTi fails to
+  write its HTML report (e.g. pyGSTi 0.9.14.3 raises in
+  `tools/rbtheory.py` with NumPy 2.4). The error is logged, and the results, PTMs, and
+  summary are saved before the report is written.
 
 ### Security
 

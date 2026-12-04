@@ -42,6 +42,7 @@ dataset instead.
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import pygsti
 import pygsti.report.reportables as rptbl
 import pytest
@@ -49,6 +50,7 @@ from pygsti.modelpacks import smq1Q_XYI, smq2Q_XYCPHASE
 from scipy.stats import norm
 from uncertainties import UFloat, unumpy
 
+import qcal.settings as settings
 from qcal.backend.emulator import Emulator
 from qcal.characterization.tomography.gst import (
     GST,
@@ -485,6 +487,40 @@ class TestGSTBootstrapErrorBars:
                 hessian_gst.entanglement_infidelity[mode].values()
             ])
             assert 0.1 < boot / hess < 10, (mode, boot, hess)
+
+
+class TestGSTSavedSummary:
+
+    def test_summary_saved_as_csv(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(settings.Settings, 'save_data', True)
+        monkeypatch.setattr(
+            settings.Settings, 'data_save_path', f'{tmp_path}/'
+        )
+        np.random.seed(1234)  # shot sampling
+        gst = single_qubit_gst(
+            Config(EXAMPLE_CONFIG_PATH), modes=('Target', 'full TP'),
+            simulator=DensityMatrixSimulator(
+                error_model=DepolarizingNoise(single_qubit=0.01)
+            ),
+            n_shots=1000, error_bar_method='hessian',
+        )
+        gst.run()
+        save_path = Path(gst.data_manager.save_path)
+        assert save_path.is_relative_to(tmp_path)
+
+        # The csv has a value and an error column per metric.
+        csv = pd.read_csv(
+            save_path / 'summary.csv', header=[0, 1], index_col=[0, 1]
+        )
+        for name in gst.summary.columns:
+            fit = gst.summary.loc[('full TP', 'Gxpi2:0'), name]
+            assert csv.loc[('full TP', 'Gxpi2:0'), (name, 'Value')] == (
+                pytest.approx(fit.n)
+            )
+            assert csv.loc[('full TP', 'Gxpi2:0'), (name, 'Error')] == (
+                pytest.approx(fit.s)
+            )
+            assert np.isnan(csv.loc[('Target', 'Gxpi2:0'), (name, 'Error')])
 
 
 @pytest.fixture(scope='module')
