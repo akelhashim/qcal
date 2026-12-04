@@ -43,8 +43,11 @@ import qcal.settings as settings
 from qcal.backend.emulator import Emulator
 from qcal.benchmarking.cb import (
     CB,
+    _abbreviate_pauli,
     _decay_array,
     _fit_decay_curve,
+    _mcm_layout,
+    _mcm_polarization_and_infidelity,
     _mean_sem,
     _polarization_and_infidelity,
     _propagate_sign,
@@ -54,9 +57,10 @@ from qcal.benchmarking.cb import (
 from qcal.circuit import Circuit, Cycle
 from qcal.config import Config
 from qcal.fitting.fit import FitExponential
-from qcal.gates.single_qubit import SX, H, Meas, S, X
+from qcal.gates.single_qubit import SX, H, Id, Meas, S, X
 from qcal.gates.two_qubit import CNOT, CZ
 from qcal.qpu.qpu import QPU
+from qcal.results import PerShotResults
 from qcal.simulation.error_models import (
     CustomErrorModel,
     DepolarizingNoise,
@@ -1074,8 +1078,350 @@ class TestCBRunSaving:
 
 
 # ---------------------------------------------------------------------
+# Mid-circuit measurement outcomes
+# ---------------------------------------------------------------------
+
+
+class TestMCMLayout:
+    """_mcm_layout: which MCM layers can have their outcomes analyzed."""
+
+    def test_layer_with_idle_qubit(self):
+        layout, reason = _mcm_layout(Cycle({Meas(0), X(1)}))
+        assert layout == ((0,),)
+        assert reason == ''
+
+    def test_no_measurements_gives_empty_layout(self):
+        assert _mcm_layout(Cycle({CZ(0, 1)})) == ((), '')
+
+    def test_circuit_with_two_measurement_cycles(self):
+        circuit = Circuit([Cycle({Meas(0)}), Cycle({X(2)}), Cycle({Meas(1)})])
+        assert _mcm_layout(circuit) == (((0,), (1,)), '')
+
+    def test_identity_on_measured_qubit_is_allowed(self):
+        circuit = Circuit([Cycle({Id(0)}), Cycle({Meas(0)})])
+        assert _mcm_layout(circuit) == (((0,),), '')
+
+    @pytest.mark.parametrize(
+        'cycle_or_circuit',
+        [
+            Circuit([Cycle({X(0)}), Cycle({Meas(0)})]),
+            Cycle({Meas(0, basis='X')}),
+            Circuit([Cycle({Meas(0)}), Cycle({Meas(0)})]),
+        ],
+        ids=['gate-on-measured-qubit', 'x-basis', 'measured-twice'],
+    )
+    def test_unsupported_layers(self, cycle_or_circuit):
+        layout, reason = _mcm_layout(cycle_or_circuit)
+        assert layout is None
+        assert reason
+
+
+class TestMCMPolarizationAndInfidelity:
+    """_mcm_polarization_and_infidelity: average over (Pauli, mask)."""
+
+    def test_perfect_decays_give_zero_infidelity(self):
+        one = ufloat(1.0, 0.01)
+        _, e_F = _mcm_polarization_and_infidelity(
+            {'Z': one, 'Z:Z': one, 'I:Z': one}, 1, 1
+        )
+        assert e_F.n == pytest.approx(0.0)
+
+    def test_single_measured_qubit_averages_all_three_decays(self):
+        # 4^1 - 1 = 3 nontrivial (Pauli, mask) pairs, all fully sampled
+        polarization, e_F = _mcm_polarization_and_infidelity(
+            {
+                'Z': ufloat(0.9, 0),
+                'Z:Z': ufloat(0.8, 0),
+                'I:Z': ufloat(0.7, 0),
+            },
+            1, 1,
+        )
+        assert polarization.n == pytest.approx(0.8)
+        assert e_F.n == pytest.approx(0.75 * 0.2)
+
+
+class TestAbbreviatePauli:
+
+    def test_short_pauli_unchanged(self):
+        assert _abbreviate_pauli('IXYZ') == 'IXYZ'
+
+    def test_long_pauli_elided(self):
+        assert _abbreviate_pauli('XYIZZIXZXY') == 'XYI...ZXY'
+
+    def test_masked_key_keeps_separator(self):
+        # The whole key is longer than max_len, but neither part is.
+        assert _abbreviate_pauli('IIIXX:ZIIII') == 'IIIXX:ZIIII'
+
+    def test_masked_key_parts_elided_separately(self):
+        assert (
+            _abbreviate_pauli('XYIZZIXZXY:ZIIIIIIIIZ')
+            == 'XYI...ZXY:ZII...IIZ'
+        )
+
+    def test_masked_keys_stay_distinct(self):
+        keys = ['IIIIX', 'IIIIX:ZIIII', 'IIIIX:IZIII', 'IIIXI:ZIIII']
+        assert len({_abbreviate_pauli(k) for k in keys}) == len(keys)
+
+
+class TestCBMCMOutcomes:
+    """CB of an MCM layer, using the MCM outcomes when reported.
+
+    The layer is an MCM on qubit 0 and an idle (X) gate on qubit 1,
+    with a uniform stochastic instrument as the error model (Hines &
+    Proctor, arXiv:2406.09299): pre- and post-measurement bit flips
+    (a, b) on qubit 0, and Pauli errors on qubit 1. The process
+    fidelity is the probability of no error, (1 - p_ab) (1 - p_idle).
+    a = b = 1 is a pure assignment error, which is invisible without
+    the MCM outcomes.
+    """
+
+    DEPTHS = [2, 4, 8]
+
+    @staticmethod
+    def _cb(
+        config, depths=None, n_randomizations=10, idle_gate=X, **kwargs
+    ):
+        return CB(
+            Emulator, config, Cycle({Meas(0), idle_gate(1)}),
+            depths or TestCBMCMOutcomes.DEPTHS, n_decays=50,
+            n_randomizations=n_randomizations, n_shots=1000,
+            simulator=DensityMatrixSimulator(error_model={}), **kwargs,
+        )
+
+    @pytest.fixture(scope='class')
+    @staticmethod
+    def noisy_cbs():
+        random.seed(5)
+        np.random.seed(5)
+        rng = np.random.default_rng(5)
+        config = Config(EXAMPLE_CONFIG_PATH)
+        cbs = {}
+        for with_per_shot in (True, False):
+            cb = TestCBMCMOutcomes._cb(config)
+            cb.generate_circuits()
+            _simulate_mcm_layer(
+                cb, 1000, rng, with_per_shot=with_per_shot,
+                **_MCM_NOISE,
+            )
+            _quiet(cb.analyze)
+            cbs[with_per_shot] = cb
+        return cbs
+
+    def test_recovers_process_infidelity(self, noisy_cbs):
+        cb = noisy_cbs[True]
+        assert cb.uses_mcm_outcomes
+        e_F = cb.process_infidelity
+        assert e_F.n == pytest.approx(
+            _mcm_true_infidelity(), abs=N_SIGMA * e_F.s
+        )
+
+    def test_every_pauli_and_mask_is_fit(self, noisy_cbs):
+        # 8 final Paulis (I/Z on qubit 0) x 2 masks, minus (II, II)
+        paulis = [p0 + p1 for p0 in 'IZ' for p1 in 'IXYZ']
+        expected = {p for p in paulis if p != 'II'} | {
+            f'{p}:ZI' for p in paulis
+        }
+        cb = noisy_cbs[True]
+        assert set(cb.pauli_fidelities['interleaved']) == expected
+        assert set(cb.pauli_decays['interleaved']) == expected
+
+    def test_without_per_shot_results_assignment_error_is_missed(
+        self, noisy_cbs
+    ):
+        cb = noisy_cbs[False]
+        assert not cb.uses_mcm_outcomes
+        assert not any(':' in p for p in cb.pauli_fidelities['interleaved'])
+        e_F = cb.process_infidelity
+        assert e_F.n < _mcm_true_infidelity() - N_SIGMA * e_F.s
+
+    def test_without_per_shot_results_analysis_is_unchanged(
+        self, noisy_cbs
+    ):
+        cb = noisy_cbs[False]
+        _, expected = _polarization_and_infidelity(
+            list(cb.pauli_fidelities['interleaved'].values()), 2
+        )
+        assert cb.process_infidelity.n == pytest.approx(expected.n)
+
+    def test_noiseless_mcm_decays_are_one(self, config):
+        cb = self._cb(config, n_randomizations=3)
+        cb.generate_circuits()
+        _simulate_mcm_layer(cb, 20, np.random.default_rng(0))
+        _quiet(cb.analyze)
+        assert cb.uses_mcm_outcomes
+        decays = cb.pauli_decays['interleaved']
+        assert len(decays) == 15
+        for key, decay in decays.items():
+            assert np.allclose(unumpy.nominal_values(decay), 1.0), key
+
+    def test_subsystem_infidelities(self, config):
+        random.seed(6)
+        np.random.seed(6)
+        cb = self._cb(config, analyze_subsystems=True)
+        cb.generate_circuits()
+        _simulate_mcm_layer(
+            cb, 1000, np.random.default_rng(6), **_MCM_NOISE
+        )
+        _quiet(cb.analyze)
+        expected = {
+            (0,): sum(_MCM_NOISE['p_ab'].values()),
+            (1,): sum(_MCM_NOISE['p_idle'].values()),
+        }
+        for s, value in expected.items():
+            e_F = cb.subsystem_infidelities[s]
+            assert e_F.n == pytest.approx(value, abs=N_SIGMA * e_F.s), s
+
+    def test_reanalysis_without_per_shot_results_drops_masked_decays(
+        self, config
+    ):
+        cb = self._cb(config, n_randomizations=2, analyze_subsystems=True)
+        cb.generate_circuits()
+        _simulate_mcm_layer(cb, 20, np.random.default_rng(0))
+        _quiet(cb.analyze)
+        assert any(':' in p for p in cb.pauli_decays['interleaved'])
+
+        for circuit in cb.circuits()['circuit']:
+            circuit.per_shot_results = None
+        _quiet(cb.analyze)
+        assert not cb.uses_mcm_outcomes
+        stores = [cb.pauli_decays['interleaved'], cb.fit['interleaved']]
+        stores += cb.subsystem_pauli_decays['interleaved'].values()
+        stores += cb.subsystem_fit['interleaved'].values()
+        for store in stores:
+            assert not any(':' in p for p in store)
+
+    def test_odd_depth_falls_back(self, config, caplog):
+        cb = self._cb(
+            config, depths=[1, 2], n_randomizations=2, idle_gate=Id
+        )
+        cb.generate_circuits()
+        _simulate_mcm_layer(cb, 20, np.random.default_rng(0))
+        _quiet(cb.analyze)
+        assert not cb.uses_mcm_outcomes
+        assert 'even' in caplog.text
+
+    def test_mismatched_per_shot_results_fall_back(self, config, caplog):
+        cb = self._cb(config, n_randomizations=2)
+        cb.generate_circuits()
+        _simulate_mcm_layer(cb, 20, np.random.default_rng(0))
+        circuit = cb.circuits()['circuit'].iloc[0]
+        psr = circuit.per_shot_results
+        circuit.per_shot_results = PerShotResults(
+            outcomes=psr.outcomes[:, 1:], kept=psr.kept,
+            columns=psr.columns[1:],
+        )
+        _quiet(cb.analyze)
+        assert not cb.uses_mcm_outcomes
+        assert 'measurement cycles' in caplog.text
+
+
+# ---------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------
+
+
+# USI error model of the MCM layer in TestCBMCMOutcomes: probabilities
+# of (pre, post) bit flips on the measured qubit 0, Pauli errors on the
+# idle qubit 1, and final readout bit flips.
+_MCM_NOISE = {
+    'p_ab': {(1, 0): 0.01, (0, 1): 0.005, (1, 1): 0.02},
+    'p_idle': {'X': 0.004, 'Z': 0.006},
+    'p_readout': 0.02,
+}
+
+
+def _mcm_true_infidelity():
+    """Process infidelity of the _MCM_NOISE instrument.
+
+    Returns:
+        float: 1 - P(no error) = 1 - (1 - p_ab) (1 - p_idle).
+    """
+    return 1 - (
+        (1 - sum(_MCM_NOISE['p_ab'].values()))
+        * (1 - sum(_MCM_NOISE['p_idle'].values()))
+    )
+
+
+def _simulate_mcm_layer(
+    cb, n_shots, rng, with_per_shot=True, p_ab=None, p_idle=None,
+    p_readout=0.0,
+):
+    """Pauli-frame simulation of CB circuits of an MCM layer.
+
+    The layer measures qubit 0 and applies a Pauli (or nothing) to
+    qubit 1, so the Pauli twirls and the layer leave a Pauli error
+    frame unchanged, and every ideal outcome is deterministic. Each
+    circuit's results (and, if with_per_shot, its per-shot results with
+    one measurement cycle per MCM, then the final one) are written to
+    the circuit.
+
+    Args:
+        cb (CB): CB instance whose circuits were generated.
+        n_shots (int): number of shots per circuit.
+        rng (np.random.Generator): random number generator.
+        with_per_shot (bool): whether to write per-shot results.
+        p_ab (dict | None): probabilities of (pre, post) bit flips on
+            qubit 0 in each application of the layer.
+        p_idle (dict | None): probabilities of 'X'/'Y'/'Z' errors on
+            qubit 1 in each application of the layer.
+        p_readout (float): probability of a final readout bit flip.
+    """
+    p_ab = p_ab or {}
+    p_idle = p_idle or {}
+    ab_keys = [(0, 0), *p_ab]
+    ab_probs = [1 - sum(p_ab.values()), *p_ab.values()]
+    idle_keys = ['I', *p_idle]
+    idle_probs = [1 - sum(p_idle.values()), *p_idle.values()]
+    qubits = cb._qubits
+    n = len(qubits)
+
+    for _, row in cb.circuits().iterrows():
+        depth = row['depth']
+        twirls = [tuple(t) for t in row['twirl_strings']]
+        interleaved = row['experiment'] == 'interleaved'
+        op = cb._cycle_or_circuit if interleaved else Cycle()
+        x = np.zeros((n_shots, n), dtype=int)
+        z = np.zeros((n_shots, n), dtype=int)
+        mcm_reads = []
+        for i in range(depth if interleaved else 0):
+            ab = rng.choice(len(ab_keys), size=n_shots, p=ab_probs)
+            ideal = sum(t[0] in 'XY' for t in twirls[:i + 1]) % 2
+            x[:, 0] ^= np.array([ab_keys[k][0] for k in ab])
+            mcm_reads.append(ideal ^ x[:, 0])
+            x[:, 0] ^= np.array([ab_keys[k][1] for k in ab])
+            z[:, 0] = 0  # dephased onto a Z eigenstate
+            err = np.array(idle_keys)[
+                rng.choice(len(idle_keys), size=n_shots, p=idle_probs)
+            ]
+            x[:, 1] ^= np.isin(err, ['X', 'Y'])
+            z[:, 1] ^= np.isin(err, ['Y', 'Z'])
+
+        final = np.zeros((n_shots, n), dtype=int)
+        for q in range(n):
+            basis = row['measurement_basis'][q].replace('I', 'Z')
+            pattern = tuple(basis if j == q else 'I' for j in range(n))
+            ideal = (1 - _propagate_sign(pattern, twirls, op, depth)) // 2
+            flip = {'X': z[:, q], 'Y': x[:, q] ^ z[:, q], 'Z': x[:, q]}
+            readout = rng.random(n_shots) < p_readout
+            final[:, q] = ideal ^ flip[basis] ^ readout
+
+        counts = {}
+        for shot in final:
+            bits = ''.join(map(str, shot))
+            counts[bits] = counts.get(bits, 0) + 1
+        circuit = row['circuit']
+        circuit.results = counts
+        if with_per_shot:
+            columns = tuple((j, 0) for j in range(len(mcm_reads))) + tuple(
+                (len(mcm_reads), q) for q in qubits
+            )
+            circuit.per_shot_results = PerShotResults(
+                outcomes=np.column_stack([*mcm_reads, final]).astype(
+                    np.int8
+                ),
+                kept=np.ones(n_shots, dtype=bool),
+                columns=columns,
+            )
 
 
 class _FakeCollection:

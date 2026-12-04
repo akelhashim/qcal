@@ -10,6 +10,7 @@ trueq is not installed when building docs.
 """
 from __future__ import annotations
 
+import itertools
 import logging
 from collections.abc import Iterable, Sequence
 from functools import lru_cache
@@ -45,13 +46,18 @@ from qcal.gates.single_qubit import Meas, basis_rotation, prep_rotation
 from qcal.math.utils import round_to_order_error
 from qcal.plotting.graphs import draw_qpu_heatmap
 from qcal.qpu.qpu import QPU
-from qcal.results import Results
+from qcal.results import PerShotResults, Results
 from qcal.settings import Settings
 
 logger = logging.getLogger(__name__)
 
 
 __all__ = ['CB', 'CB1', 'SC']
+
+
+# Separates the Pauli and the MCM mask in the key of a decay that includes
+# the MCM outcomes, e.g. 'IX:ZI' (see CB.pauli_decays)
+_MASK_SEPARATOR = ':'
 
 
 def compute_cycle_infidelity(
@@ -152,6 +158,26 @@ def CB(
 
     Prerequisite: cycle_or_circuit composed depth times must equal the identity
     (up to global phase) for every depth in circuit_depths.
+
+    Mid-circuit measurements (MCMs): if cycle_or_circuit contains MCMs, the
+    decay Paulis are restricted to I/Z on the measured qubits. By default,
+    the MCM outcomes are ignored, which makes CB blind to pure assignment
+    (misclassification) errors of the MCMs. If the backend reports per-shot
+    results for every circuit (circuit.per_shot_results, e.g. with
+    keep_per_shot_results=True), the MCM outcomes are also used, following
+    MCM cycle benchmarking (Hines & Proctor, arXiv:2406.09299): each final
+    parity is additionally combined with the parity of the MCM outcomes of
+    every nonzero subset (mask) of the measured qubits, and the process
+    fidelity is the average over all (Pauli, mask) pairs. This captures the
+    full error of the (randomly compiled) MCM layer, including assignment
+    errors, and needs no extra circuits. It requires every circuit depth to
+    be even, and the MCMs to be Z-basis measurements without feedforward,
+    each measuring a qubit once per application of cycle_or_circuit, on
+    qubits that no other (non-identity) gate in cycle_or_circuit acts on;
+    otherwise the MCM outcomes are ignored with a warning. The decays that
+    include the MCM outcomes are reported in pauli_decays and
+    pauli_fidelities alongside the ordinary ones, keyed by '<Pauli>:<mask>'
+    (e.g. 'IX:ZI'), and uses_mcm_outcomes reports whether they were used.
 
     Args:
         qpu (QPU): custom QPU object.
@@ -278,6 +304,18 @@ def CB(
                 if gate.is_measurement
                 for q in gate.qubits
             )
+            # Qubits measured in each measurement cycle of one
+            # application of cycle_or_circuit, used to read the MCM
+            # outcomes out of each circuit's per-shot results. None
+            # (with the reason why) if the MCMs don't form a layer
+            # whose outcomes can be analyzed (see analyze()).
+            self._mcm_layout, self._mcm_unsupported_reason = _mcm_layout(
+                cycle_or_circuit
+            )
+            # Whether analyze() used the MCM outcomes, which happens
+            # only when every interleaved circuit reports per-shot
+            # results (see analyze()).
+            self._uses_mcm_outcomes = False
 
             if targeted_decays is not None:
                 for pauli in targeted_decays:
@@ -438,6 +476,13 @@ def CB(
         def pauli_decays(self) -> dict[str, dict[str, np.ndarray]]:
             """Estimated per-Pauli decays.
 
+            Keyed by the Pauli measured at the end of the circuit, e.g.
+            'IX'. If uses_mcm_outcomes is True, the interleaved
+            experiment also has decays that include the MCM outcomes,
+            keyed by '<Pauli>:<mask>', e.g. 'IX:ZI', where the mask has
+            a 'Z' on every measured qubit whose MCM outcomes are
+            included in the parity, and an 'I' elsewhere.
+
             Returns:
                 dict[str, dict[str, np.ndarray]]: experiment ('interleaved'
                     or 'reference') to (Pauli string to decay array) map.
@@ -452,11 +497,26 @@ def CB(
         def pauli_fidelities(self) -> dict[str, dict[str, ufloat]]:
             """Estimated per-Pauli fidelities.
 
+            Keyed the same way as pauli_decays.
+
             Returns:
                 dict[str, dict[str, ufloat]]: experiment ('interleaved'
                     or 'reference') to (Pauli string to fidelity) map.
             """
             return self._pauli_fidelities
+
+        @property
+        def uses_mcm_outcomes(self) -> bool:
+            """Whether analyze() used the mid-circuit measurement outcomes.
+
+            True only if cycle_or_circuit contains mid-circuit
+            measurements and every interleaved circuit reported
+            per-shot results (see analyze()).
+
+            Returns:
+                bool: whether the MCM outcomes were used.
+            """
+            return self._uses_mcm_outcomes
 
         @property
         def process_fidelity(self) -> ufloat | float:
@@ -1005,6 +1065,7 @@ def CB(
             logger.info(" Analyzing the results...")
 
             depths = np.array(self._circuit_depths, dtype=float)
+            mcm_shot_data = self._load_mcm_shot_data()
             polarizations: dict[str, ufloat] = {}
             subsystem_polarizations: dict[str, dict[tuple, ufloat]] = {
                 experiment: {} for experiment in self._experiments
@@ -1107,6 +1168,10 @@ def CB(
                         experiment, depths, subsystem_local_evs
                     )
 
+                # The reference experiment has no MCMs
+                if experiment == 'interleaved' and mcm_shot_data:
+                    self._analyze_mcm_outcomes(depths, mcm_shot_data)
+
                 # Analyze the fidelity for each experiment
                 # The interleaved experiment's process infidelity is the
                 # dressed infidelity of cycle_or_circuit (it still
@@ -1116,12 +1181,9 @@ def CB(
                 infidelity_key = (
                     'dressed' if experiment == 'interleaved' else experiment
                 )
-                fidelities = list(
-                    self._pauli_fidelities[experiment].values()
-                )
-                if fidelities:
-                    polarization, e_F = _polarization_and_infidelity(
-                        fidelities, len(self._qubits)
+                if self._pauli_fidelities[experiment]:
+                    polarization, e_F = self._estimate_polarization(
+                        experiment, self._qubits
                     )
                     polarizations[experiment] = polarization
                     self._process_infidelities[infidelity_key] = e_F
@@ -1342,13 +1404,11 @@ def CB(
             """
             for s in self._subsystems:
                 if len(self._subsystem_positions[s]) == len(self._qubits):
-                    local_fidelities = list(
-                        self._pauli_fidelities[experiment].values()
-                    )
+                    local_fidelities = self._pauli_fidelities[experiment]
                 else:
-                    local_fidelities = list(
+                    local_fidelities = (
                         self._subsystem_pauli_fidelities[experiment]
-                        .get(s, {}).values()
+                        .get(s, {})
                     )
                 if not local_fidelities:
                     logger.warning(
@@ -1357,11 +1417,285 @@ def CB(
                     )
                     continue
 
-                polarization, e_F_sub = _polarization_and_infidelity(
-                    local_fidelities, len(s)
+                polarization, e_F_sub = self._estimate_polarization(
+                    experiment, s
                 )
                 subsystem_polarizations[experiment][s] = polarization
                 self._subsystem_infidelities[experiment][s] = e_F_sub
+
+        def _estimate_polarization(
+            self, experiment: str, s: tuple
+        ) -> tuple[ufloat, ufloat]:
+            """Polarization and process infidelity of a subsystem.
+
+            For the full register this uses self._pauli_fidelities,
+            and for a gate-body subsystem its own
+            self._subsystem_pauli_fidelities. If the MCM outcomes were
+            analyzed and s contains a measured qubit, these include the
+            decays with an MCM mask, which are weighted as in
+            _mcm_polarization_and_infidelity; otherwise this is the
+            plain average of _polarization_and_infidelity.
+
+            Args:
+                experiment (str): 'interleaved' or 'reference'.
+                s (tuple): subsystem qubits.
+
+            Returns:
+                tuple[ufloat, ufloat]: (polarization, process
+                    infidelity).
+            """
+            if len(self._subsystem_positions[s]) == len(self._qubits):
+                fidelities = self._pauli_fidelities[experiment]
+            else:
+                fidelities = self._subsystem_pauli_fidelities[
+                    experiment
+                ].get(s, {})
+            n_measured = sum(q in self._measured_qubits for q in s)
+            if (
+                experiment == 'interleaved'
+                and self._uses_mcm_outcomes
+                and n_measured > 0
+            ):
+                return _mcm_polarization_and_infidelity(
+                    fidelities, len(s), n_measured
+                )
+            return _polarization_and_infidelity(
+                list(fidelities.values()), len(s)
+            )
+
+        def _load_mcm_shot_data(
+            self,
+        ) -> dict[int, tuple[np.ndarray, ...]] | None:
+            """Read the MCM outcomes of every interleaved circuit.
+
+            The MCM outcomes are only used if cycle_or_circuit contains
+            mid-circuit measurements that form a supported layer (see
+            _mcm_layout), every circuit depth is even, and every
+            interleaved circuit reports per-shot results
+            (circuit.per_shot_results) laid out as expected. Otherwise
+            None is returned and the MCM outcomes are ignored, so the
+            analysis is unchanged.
+
+            Returns:
+                dict[int, tuple[np.ndarray, ...]] | None: CircuitSet
+                    index to the arrays returned by _mcm_shot_data, or
+                    None if the MCM outcomes are not used.
+            """
+            self._uses_mcm_outcomes = False
+            # Drop the masked decays of any previous analysis
+            masked_stores = [
+                self._pauli_decays['interleaved'],
+                self._pauli_fidelities['interleaved'],
+                self._fit['interleaved'],
+            ]
+            for store in (
+                self._subsystem_pauli_decays['interleaved'],
+                self._subsystem_pauli_fidelities['interleaved'],
+                self._subsystem_fit['interleaved'],
+            ):
+                masked_stores.extend(store.values())
+            for store in masked_stores:
+                for key in [k for k in store if _MASK_SEPARATOR in k]:
+                    del store[key]
+
+            if not self._measured_qubits:
+                return None
+            df = self._circuits.subset(experiment='interleaved')()
+            if any(
+                getattr(circuit, 'per_shot_results', None) is None
+                for circuit in df['circuit']
+            ):
+                logger.info(
+                    " Per-shot results were not reported for every "
+                    "circuit; the MCM outcomes are not used."
+                )
+                return None
+            if self._mcm_layout is None:
+                logger.warning(
+                    " The MCM outcomes are not used, since "
+                    f"{self._mcm_unsupported_reason}."
+                )
+                return None
+            if any(depth % 2 for depth in self._circuit_depths):
+                logger.warning(
+                    " The MCM outcomes are only used when every circuit "
+                    "depth is even; got depths "
+                    f"{self._circuit_depths}. The MCM outcomes are not "
+                    "used."
+                )
+                return None
+
+            shot_data = {}
+            for idx, row in df.iterrows():
+                try:
+                    shot_data[idx] = _mcm_shot_data(
+                        row['circuit'].per_shot_results,
+                        self._qubits,
+                        self._mcm_layout,
+                        row['twirl_strings'],
+                        row['depth'],
+                    )
+                except ValueError as e:
+                    logger.warning(
+                        f" {e} The MCM outcomes are not used."
+                    )
+                    return None
+
+            self._uses_mcm_outcomes = True
+            return shot_data
+
+        def _analyze_mcm_outcomes(
+            self,
+            depths:         np.ndarray,
+            mcm_shot_data:  dict[int, tuple[np.ndarray, ...]],
+        ) -> None:
+            """Fit the interleaved decays that include the MCM outcomes.
+
+            Following Hines & Proctor (arXiv:2406.09299), each circuit
+            also estimates the expectation value of its final Pauli
+            parity times the parity of the MCM outcomes of the measured
+            qubits in a nonzero mask, (-1)^(t . s), where s is the XOR
+            over all applications of cycle_or_circuit of each MCM
+            outcome with its ideal value. This is done for every final
+            Pauli in the circuit's group, and for the all-identity final
+            Pauli (whose signal comes from the MCM outcomes alone). The
+            fits are stored alongside the ordinary ones in
+            self._pauli_decays/_pauli_fidelities/_fit, keyed by
+            '<Pauli>:<mask>' (see _mask_key).
+
+            If analyze_subsystems is True, the same is done for every
+            gate-body subsystem containing a measured qubit, with the
+            local Pauli and local mask, and the fits are stored in
+            self._subsystem_pauli_decays/_subsystem_pauli_fidelities/
+            _subsystem_fit.
+
+            Args:
+                depths (np.ndarray): circuit depths (float array).
+                mcm_shot_data (dict[int, tuple[np.ndarray, ...]]):
+                    output of _load_mcm_shot_data.
+            """
+            n = len(self._qubits)
+            identity = 'I' * n
+            measured = [
+                i for i, q in enumerate(self._qubits)
+                if q in self._measured_qubits
+            ]
+            masks = _nonzero_masks(measured, n)
+
+            evs: dict[str, dict[int, list[float]]] = {}
+            subsystem_evs: dict[tuple, dict[str, dict[int, list[float]]]] = {}
+            df = self._circuits.subset(experiment='interleaved')()
+            for idx, row in df.iterrows():
+                data = mcm_shot_data[idx]
+                depth = row['depth']
+                paulis = dict(zip(
+                    row['group_paulis'], row['group_signs'], strict=True
+                ))
+                paulis.setdefault(identity, 1)
+
+                for pauli, sign in paulis.items():
+                    active = tuple(i for i, p in enumerate(pauli) if p != 'I')
+                    scale = self._readout_scale(active)
+                    for mask, mask_positions in masks:
+                        ev = _mcm_parity_ev(data, active, mask_positions)
+                        evs.setdefault(_mask_key(pauli, mask), {}).setdefault(
+                            depth, []
+                        ).append(sign * ev / scale)
+
+                if self._analyze_subsystems:
+                    self._accumulate_subsystem_mcm_evs(
+                        row, data, list(paulis), subsystem_evs
+                    )
+
+            for key, depth_evs in evs.items():
+                decay = _decay_array(self._circuit_depths, depth_evs)
+                fit, f = _fit_decay_curve(
+                    depths, decay, f"Pauli {key}", 'interleaved'
+                )
+                self._pauli_decays['interleaved'][key] = decay
+                if fit is not None:
+                    self._fit['interleaved'][key] = fit
+                    self._pauli_fidelities['interleaved'][key] = f
+
+            for s, local_evs in subsystem_evs.items():
+                for key, depth_evs in local_evs.items():
+                    decay = _decay_array(self._circuit_depths, depth_evs)
+                    fit, f = _fit_decay_curve(
+                        depths, decay, f"subsystem {s} pattern '{key}'",
+                        'interleaved',
+                    )
+                    if fit is None:
+                        continue
+                    self._subsystem_pauli_decays['interleaved'].setdefault(
+                        s, {}
+                    )[key] = decay
+                    self._subsystem_fit['interleaved'].setdefault(
+                        s, {}
+                    )[key] = fit
+                    self._subsystem_pauli_fidelities[
+                        'interleaved'
+                    ].setdefault(s, {})[key] = f
+
+        def _accumulate_subsystem_mcm_evs(
+            self,
+            row:            pd.Series,
+            data:           tuple[np.ndarray, ...],
+            paulis:         list[str],
+            subsystem_evs:  dict[tuple, dict[str, dict[int, list[float]]]],
+        ) -> None:
+            """Accumulate one circuit's MCM-resolved EVs per subsystem.
+
+            The analog of _accumulate_subsystem_evs for the decays that
+            include the MCM outcomes: each final Pauli is restricted to
+            every gate-body subsystem containing a measured qubit, and
+            combined with every nonzero local mask. Each (local Pauli,
+            local mask) pair is only accumulated once per circuit.
+
+            Args:
+                row (pd.Series): this circuit's CircuitSet row.
+                data (tuple[np.ndarray, ...]): this circuit's output of
+                    _mcm_shot_data.
+                paulis (list[str]): final Paulis estimated from this
+                    circuit, including the all-identity Pauli.
+                subsystem_evs (dict): accumulator, mutated in place:
+                    subsystem -> '<local Pauli>:<local mask>' -> depth
+                    -> list of signed EVs.
+            """
+            n = len(self._qubits)
+            depth = row['depth']
+            twirl_tuples = [tuple(ts) for ts in row['twirl_strings']]
+            for s in self._subsystems:
+                positions_s = self._subsystem_positions[s]
+                if len(positions_s) == n:
+                    continue  # the full register is fit directly
+                measured_s = [
+                    i for i, p in enumerate(positions_s)
+                    if self._qubits[p] in self._measured_qubits
+                ]
+                if not measured_s:
+                    continue
+
+                local_masks = _nonzero_masks(measured_s, len(positions_s))
+                for pattern in {
+                    tuple(pauli[i] for i in positions_s) for pauli in paulis
+                }:
+                    sign = _propagate_sign(
+                        _pad_pauli(pattern, positions_s, n),
+                        twirl_tuples, self._cycle_or_circuit, depth,
+                    )
+                    active = tuple(
+                        p for p, c in zip(positions_s, pattern, strict=True)
+                        if c != 'I'
+                    )
+                    scale = self._readout_scale(active)
+                    for mask, local_positions in local_masks:
+                        mask_positions = tuple(
+                            positions_s[i] for i in local_positions
+                        )
+                        ev = _mcm_parity_ev(data, active, mask_positions)
+                        subsystem_evs.setdefault(s, {}).setdefault(
+                            _mask_key(''.join(pattern), mask), {}
+                        ).setdefault(depth, []).append(sign * ev / scale)
 
         def _compute_subsystem_bare_infidelities(
             self,
@@ -2642,18 +2976,35 @@ def _abbreviate_pauli(
 ) -> str:
     """Shorten a long Pauli string by eliding its middle.
 
-    For example, 'XYIZZIXZXY' becomes 'XYI...ZXY'.
+    A key that includes the MCM outcomes ('<Pauli>:<mask>', see
+    CB.pauli_decays) has its Pauli and mask shortened separately, so
+    the separator and both ends of each survive.
+
+    Example:
+        >>> _abbreviate_pauli('XYIZZIXZXY')
+        'XYI...ZXY'
+        >>> _abbreviate_pauli('IIIXX')
+        'IIIXX'
+        >>> _abbreviate_pauli('IIIXX:ZIIII')
+        'IIIXX:ZIIII'
+        >>> _abbreviate_pauli('XYIZZIXZXY:ZIIIIIIIIZ')
+        'XYI...ZXY:ZII...IIZ'
 
     Args:
-        pauli (str): the Pauli string.
-        max_len (int, optional): strings at most this long are returned
-            unchanged. Defaults to 9.
+        pauli (str): the Pauli string, or a '<Pauli>:<mask>' key.
+        max_len (int, optional): Pauli strings (and masks) at most this
+            long are returned unchanged. Defaults to 9.
         n_keep (int, optional): number of characters kept at each end.
             Defaults to 3.
 
     Returns:
-        str: the (possibly abbreviated) Pauli string.
+        str: the (possibly abbreviated) Pauli string or key.
     """
+    if _MASK_SEPARATOR in pauli:
+        return _MASK_SEPARATOR.join(
+            _abbreviate_pauli(part, max_len, n_keep)
+            for part in pauli.split(_MASK_SEPARATOR)
+        )
     if len(pauli) <= max_len:
         return pauli
     return f'{pauli[:n_keep]}...{pauli[-n_keep:]}'
@@ -2686,3 +3037,290 @@ def _truncate_legend(
         + [f'⋮ ({len(handles) - max_entries} more)']
         + labels[-n_tail:],
     )
+
+
+def _mcm_layout(
+    cycle_or_circuit: Cycle | Circuit,
+) -> tuple[tuple[tuple[int, ...], ...] | None, str]:
+    """Measurement cycles of one application of a cycle or circuit.
+
+    The MCM outcomes can only be analyzed (see CB.analyze) if the
+    mid-circuit measurements form an MCM layer in the sense of
+    arXiv:2406.09299: every measurement is a computational-basis
+    measurement without feedforward, each measured qubit is measured
+    once per application of cycle_or_circuit, and no other gate acts on
+    a measured qubit (other than identities).
+
+    Args:
+        cycle_or_circuit (Cycle | Circuit): the benchmarked cycle or
+            circuit.
+
+    Returns:
+        tuple[tuple[tuple[int, ...], ...] | None, str]: (the sorted
+            qubits measured in each measurement cycle, in order, and an
+            empty string) if the layer is supported, or (None, the
+            reason why not) otherwise. A cycle or circuit without
+            measurements gives an empty layout.
+    """
+    cycles = (
+        [cycle_or_circuit] if isinstance(cycle_or_circuit, Cycle)
+        else [c for c in cycle_or_circuit.cycles if not c.is_barrier]
+    )
+
+    layout = []
+    measured: set[int] = set()
+    for cycle in cycles:
+        reads = []
+        for gate in cycle.gates:
+            if not gate.is_measurement:
+                continue
+            basis = str(gate.params.get('basis', 'Z')).upper()
+            if basis not in ('Z', '+Z'):
+                return None, (
+                    f"the MCM on qubit(s) {gate.qubits} is in the "
+                    f"'{basis}' basis, not the Z basis"
+                )
+            if gate.params.get('apply'):
+                return None, (
+                    f"the MCM on qubit(s) {gate.qubits} has conditional "
+                    "feedforward"
+                )
+            reads.extend(gate.qubits)
+        if reads:
+            if measured & set(reads) or len(set(reads)) != len(reads):
+                return None, (
+                    "a qubit is measured more than once per application "
+                    "of cycle_or_circuit"
+                )
+            measured.update(reads)
+            layout.append(tuple(sorted(reads)))
+
+    for cycle in cycles:
+        for gate in cycle.gates:
+            if (
+                not gate.is_measurement
+                and measured & set(gate.qubits)
+                and not gate.is_identity
+            ):
+                return None, (
+                    f"the gate {gate.name} acts on measured qubit(s) "
+                    f"{tuple(measured & set(gate.qubits))}"
+                )
+    return tuple(layout), ''
+
+
+def _mcm_shot_data(
+    per_shot_results:  PerShotResults,
+    qubits:            tuple[int, ...],
+    layout:            tuple[tuple[int, ...], ...],
+    twirl_strings:     list[str],
+    depth:             int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Per-shot final outcomes and MCM error parities of a CB circuit.
+
+    The circuit applies cycle_or_circuit `depth` times, the i-th
+    application (0-indexed) preceded by the twirls twirl_strings[0..i].
+    Each measured qubit starts in |0> and only Paulis and measurements
+    act on it, so its ideal MCM outcome in the i-th application is the
+    parity of the number of X or Y twirls on it up to then. Each MCM
+    outcome is XORed with its ideal value, and these are XORed over all
+    applications for each measured qubit.
+
+    Args:
+        per_shot_results (PerShotResults): the circuit's per-shot
+            results.
+        qubits (tuple[int, ...]): the CB qubits, in bitstring order.
+        layout (tuple[tuple[int, ...], ...]): qubits measured in each
+            measurement cycle of one application (see _mcm_layout).
+        twirl_strings (list[str]): the circuit's d+1 joined twirl
+            strings, ordered by qubits.
+        depth (int): number of applications of cycle_or_circuit.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]: (final,
+            final_leaked, mcm, mcm_leaked), each of shape (n_shots,
+            n_qubits) with columns ordered by qubits. final holds the
+            final outcomes, mcm the XOR over applications of each MCM
+            outcome with its ideal value (0 for unmeasured qubits), and
+            final_leaked/mcm_leaked whether that outcome (or any MCM
+            outcome of that qubit) is not 0 or 1.
+
+    Raises:
+        ValueError: if the per-shot results don't have the measurement
+            cycles expected from layout and depth.
+    """
+    position = {q: i for i, q in enumerate(qubits)}
+    cycle_columns: dict[int, dict[int, int]] = {}
+    for col, (cycle, q) in enumerate(per_shot_results.columns):
+        cycle_columns.setdefault(cycle, {})[q] = col
+    cycles = [cycle_columns[c] for c in sorted(cycle_columns)]
+
+    n_mcm_cycles = depth * len(layout)
+    if len(cycles) != n_mcm_cycles + 1:
+        raise ValueError(
+            f"Expected {n_mcm_cycles + 1} measurement cycles in the "
+            f"per-shot results of a depth-{depth} circuit, got "
+            f"{len(cycles)}."
+        )
+    if set(cycles[-1]) != set(qubits):
+        raise ValueError(
+            f"The final measurement cycle measures qubits "
+            f"{sorted(cycles[-1])}, but CB measures {list(qubits)}."
+        )
+
+    outcomes = np.asarray(per_shot_results.outcomes)
+    n_shots = outcomes.shape[0]
+    final = np.column_stack([outcomes[:, cycles[-1][q]] for q in qubits])
+    final_leaked = final > 1
+
+    mcm = np.zeros((n_shots, len(qubits)), dtype=np.int64)
+    mcm_leaked = np.zeros((n_shots, len(qubits)), dtype=bool)
+    for j in range(n_mcm_cycles):
+        application, k = divmod(j, len(layout))
+        if set(cycles[j]) != set(layout[k]):
+            raise ValueError(
+                f"Measurement cycle {j} measures qubits "
+                f"{sorted(cycles[j])}, but expected {list(layout[k])}."
+            )
+        for q in layout[k]:
+            i = position[q]
+            ideal = sum(
+                twirl[i] in ('X', 'Y')
+                for twirl in twirl_strings[:application + 1]
+            ) % 2
+            reads = outcomes[:, cycles[j][q]].astype(np.int64)
+            mcm_leaked[:, i] |= reads > 1
+            mcm[:, i] ^= (reads ^ ideal) & 1
+    return final, final_leaked, mcm, mcm_leaked
+
+
+def _mcm_parity_ev(
+    data:            tuple[np.ndarray, ...],
+    final_positions: tuple[int, ...],
+    mcm_positions:   tuple[int, ...],
+) -> float:
+    """Expectation value of a final parity times an MCM error parity.
+
+    Shots in which any of the outcomes involved leaked are discarded.
+
+    Args:
+        data (tuple[np.ndarray, ...]): output of _mcm_shot_data.
+        final_positions (tuple[int, ...]): positions of the final
+            outcomes in the parity.
+        mcm_positions (tuple[int, ...]): positions of the measured
+            qubits whose MCM error parities are included.
+
+    Returns:
+        float: unsigned expectation value, or NaN if every shot was
+            discarded.
+    """
+    final, final_leaked, mcm, mcm_leaked = data
+    fp, mp = list(final_positions), list(mcm_positions)
+    parity = (final[:, fp].sum(axis=1) + mcm[:, mp].sum(axis=1)) % 2
+    valid = ~(final_leaked[:, fp].any(axis=1) | mcm_leaked[:, mp].any(axis=1))
+    if not valid.any():
+        return np.nan
+    return float(np.mean(1 - 2 * parity[valid]))
+
+
+def _nonzero_masks(
+    measured_positions: Sequence[int], n_qubits: int
+) -> list[tuple[str, tuple[int, ...]]]:
+    """Every nonzero mask over a set of measured qubits.
+
+    Args:
+        measured_positions (Sequence[int]): positions of the measured
+            qubits.
+        n_qubits (int): length of each mask string.
+
+    Returns:
+        list[tuple[str, tuple[int, ...]]]: (mask string, positions in
+            the mask) for every nonempty subset of measured_positions,
+            where the mask string has 'Z' at those positions and 'I'
+            elsewhere, e.g. ('ZI', (0,)).
+    """
+    masks = []
+    for k in range(1, len(measured_positions) + 1):
+        for positions in itertools.combinations(measured_positions, k):
+            mask = ''.join(
+                'Z' if i in positions else 'I' for i in range(n_qubits)
+            )
+            masks.append((mask, positions))
+    return masks
+
+
+def _mask_key(pauli: str, mask: str) -> str:
+    """Key of a decay that includes the MCM outcomes, e.g. 'IX:ZI'.
+
+    Args:
+        pauli (str): Pauli measured at the end of the circuit.
+        mask (str): 'Z' on every measured qubit whose MCM outcomes are
+            included in the parity, and 'I' elsewhere.
+
+    Returns:
+        str: '<pauli>:<mask>'.
+    """
+    return f'{pauli}{_MASK_SEPARATOR}{mask}'
+
+
+def _mcm_polarization_and_infidelity(
+    fidelities:  dict[str, ufloat],
+    n_qubits:    int,
+    n_measured:  int,
+) -> tuple[ufloat, ufloat]:
+    """Polarization and process infidelity of a layer with MCMs.
+
+    By arXiv:2406.09299 (Eqs. 13, 17), the process fidelity of the
+    (randomly compiled) MCM layer is the average of the decays r_(P, t)
+    over every final Pauli P (I or Z on the n_measured measured qubits,
+    any Pauli on the rest) and every MCM mask t, so 4^n_qubits pairs,
+    with r_(I, 0) = 1. The decays with t = 0, keyed by P, are the
+    ordinary CB decays, which ignore the MCM outcomes; the rest, keyed
+    by '<P>:<t>' (see _mask_key), include them.
+
+    The final Paulis are a uniform sample, so the average is estimated
+    in two strata: the 2^m - 1 pairs with P = I and t != 0, estimated by
+    their mean, and the (N - 1) 2^m pairs with P != I, estimated by the
+    mean over sampled P of each P's mean over t, where N = 4^(n - m)
+    2^m is the number of final Paulis. This is exact if every P was
+    sampled.
+
+    Args:
+        fidelities (dict[str, ufloat]): fidelity of each decay, keyed by
+            P (for t = 0) or '<P>:<t>' (for t != 0).
+        n_qubits (int): number of qubits n.
+        n_measured (int): number of measured qubits m.
+
+    Returns:
+        tuple[ufloat, ufloat]: (polarization, process infidelity), where
+            e_F = (d^2 - 1) / d^2 * (1 - polarization) and d = 2^n.
+    """
+    by_pauli: dict[str, list[ufloat]] = {}
+    identity_fids = []
+    for key, f in fidelities.items():
+        pauli = key.partition(_MASK_SEPARATOR)[0]
+        if set(pauli) == {'I'}:
+            identity_fids.append(f)
+        else:
+            by_pauli.setdefault(pauli, []).append(f)
+
+    n_paulis = 4 ** (n_qubits - n_measured) * 2 ** n_measured
+    strata = []  # (number of pairs, mean decay)
+    if identity_fids:
+        strata.append((
+            2 ** n_measured - 1, sum(identity_fids) / len(identity_fids)
+        ))
+    if by_pauli:
+        pauli_means = [sum(fs) / len(fs) for fs in by_pauli.values()]
+        strata.append((
+            (n_paulis - 1) * 2 ** n_measured,
+            sum(pauli_means) / len(pauli_means),
+        ))
+
+    polarization = (
+        sum(size * mean for size, mean in strata)
+        / sum(size for size, _ in strata)
+    )
+    d = 2 ** n_qubits
+    e_F = (d**2 - 1) / d**2 * (1 - polarization)
+    return polarization, e_F

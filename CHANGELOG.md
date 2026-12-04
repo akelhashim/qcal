@@ -11,6 +11,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `CB` uses the mid-circuit measurement (MCM) outcomes when benchmarking a
+  cycle that contains MCMs, if the backend reports per-shot results for
+  every circuit (`circuit.per_shot_results`, e.g. with
+  `keep_per_shot_results=True`). This implements MCM cycle benchmarking
+  (arXiv:2406.09299), so the reported process
+  infidelity includes MCM assignment (misclassification) errors, which
+  are otherwise invisible. No extra circuits are needed. It requires even
+  circuit depths and Z-basis MCMs without feedforward, each measuring a
+  qubit once per application, on qubits no other gate in the cycle acts
+  on; otherwise, or without per-shot results, the analysis is unchanged.
+  The decays that include the MCM outcomes are reported in
+  `CB.pauli_decays`/`CB.pauli_fidelities` (and their subsystem
+  counterparts) alongside the ordinary ones, keyed by `'<Pauli>:<mask>'`,
+  e.g. `'IX:ZI'`, where the mask marks the measured qubits whose MCM
+  outcomes are included; they are also plotted. The new
+  `CB.uses_mcm_outcomes` reports whether the outcomes were used. The
+  per-subsystem infidelities (`analyze_subsystems=True`) use the MCM
+  outcomes as well.
 - `Gate.is_identity`: whether a gate is the identity, up to global phase.
   Non-unitary operations (measurements, reset) are never the identity.
 
