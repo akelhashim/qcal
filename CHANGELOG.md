@@ -70,6 +70,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   compared the sum of the instrument's members (its measurement-averaged
   channel) to the target's, which ignores errors in how the outcomes are
   assigned, so the reported values change.
+- qcal now requires pyGSTi >= 0.10.2 (previously >= 0.9.14.3). pyGSTi
+  0.9.14.3 cannot write the GST HTML report with NumPy 2.4.
 
 ### Deprecated
 
@@ -79,8 +81,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - GST with `Settings.save_data` no longer crashes when pyGSTi fails to
   write its HTML report (e.g. pyGSTi 0.9.14.3 raises in
-  `tools/rbtheory.py` with NumPy 2.4). The error is logged, and the results, PTMs, and
-  summary are saved before the report is written.
+  `tools/rbtheory.py` with NumPy 2.4). The error is logged, and the
+  results, PTMs, and summary are saved before the report is written.
+- `QuantumInstrumentGST` works with pyGSTi 0.10, whose POVM effects are
+  no longer arrays (constructing it raised an `AttributeError`).
 
 ### Security
 

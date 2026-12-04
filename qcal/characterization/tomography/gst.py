@@ -2406,10 +2406,8 @@ def QuantumInstrumentGST(
                 )
                 target_model.set_all_parameterizations("full TP") # TODO: CPTP
                 # Create and add the ideal quantum instrument to the target model
-                E0 = target_model.effects['0']
-                E1 = target_model.effects['1']
-                target_model[('Iz', qubits[0])] = Instrument(
-                    {'p0': np.dot(E0, E0.T), 'p1': np.dot(E1, E1.T)}
+                target_model[('Iz', qubits[0])] = _ideal_z_instrument(
+                    target_model
                 )
 
                 prep_fiducials = (
@@ -2440,10 +2438,8 @@ def QuantumInstrumentGST(
                     }
                     for q in qubits: # TODO: CPTP
                         target_model[q].set_all_parameterizations("full TP")
-                        E0 = target_model[q].effects['0']
-                        E1 = target_model[q].effects['1']
-                        target_model[q][('Iz', q)] = Instrument(
-                            {'p0': np.dot(E0, E0.T), 'p1': np.dot(E1, E1.T)}
+                        target_model[q][('Iz', q)] = _ideal_z_instrument(
+                            target_model[q]
                         )
 
                 if prep_fiducials is None:
@@ -2625,6 +2621,35 @@ def _metric_values(
     if name == 'state_prep_fidelity':
         return next(iter(values.values()))
     return values
+
+
+def _ideal_z_instrument(target_model: ExplicitOpModel) -> Instrument:
+    """Ideal Z-basis measure-and-reprepare instrument of a 1Q model.
+
+    Member ``'p<k>'`` maps a state to the post-measurement state of
+    outcome ``k``, i.e. the outer product of effect ``E_k`` with itself
+    (in the Pauli-product basis).
+
+    Example:
+        >>> from pygsti.modelpacks import smq1Q_XYI
+        >>> instrument = _ideal_z_instrument(smq1Q_XYI.target_model())
+        >>> np.round(instrument['p0'].to_dense(), 3)
+        array([[0.5, 0. , 0. , 0.5],
+               [0. , 0. , 0. , 0. ],
+               [0. , 0. , 0. , 0. ],
+               [0.5, 0. , 0. , 0.5]])
+
+    Args:
+        target_model (ExplicitOpModel): 1Q target model with effects
+            '0' and '1'.
+
+    Returns:
+        Instrument: the instrument, with members 'p0' and 'p1'.
+    """
+    effects = {k: target_model.effects[k].to_dense() for k in ('0', '1')}
+    return Instrument({
+        f'p{k}': np.outer(effect, effect) for k, effect in effects.items()
+    })
 
 
 def _format_metric(value: float | UFloat) -> str:
