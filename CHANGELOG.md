@@ -11,6 +11,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- GST error bars. `GST` (and `SimultaneousGST`, `SingleQubitGST`,
+  `TwoQubitGST`, and `QuantumInstrumentGST`) take
+  `error_bar_method='hessian'`, `'bootstrap'`, or
+  `'parametric bootstrap'`, with `n_bootstrap` (default 30). With error
+  bars, every gate and instrument metric (e.g.
+  `diamond_norm[mode][gate]`) and the state-prep fidelity are `ufloat`s,
+  and each PTM in `ptm` is an array of `ufloat`s, for every mode except
+  'Target'. The `std_dev` of each is one standard deviation (1 sigma).
+  Without error bars, they stay plain floats and arrays. The plots show
+  the error bars as ± values. Hessian error bars are cheap and also
+  appear in the saved HTML report, as 95% confidence intervals. The
+  bootstrap methods refit GST to each resampled dataset, so they take
+  about `n_bootstrap` times as long as a normal analysis. Refits whose
+  fit did not converge (they explain their data worse than the original
+  estimate does, which pyGSTi's CPTPLND fit occasionally produces) are
+  discarded with a warning. As in pyGSTi, the remaining refits are
+  gauge-optimized to the estimate before computing their spread, and are
+  kept in `bootstrap_models`. Error bars are off by default.
 - `CB` uses the mid-circuit measurement (MCM) outcomes when benchmarking a
   cycle that contains MCMs, if the backend reports per-shot results for
   every circuit (`circuit.per_shot_results`, e.g. with
@@ -33,6 +51,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Non-unitary operations (measurements, reset) are never the identity.
 
 ### Changed
+
+- GST's quantum-instrument entries in `diamond_norm` and
+  `entanglement_infidelity` (e.g. `'Iz:0'` in `QuantumInstrumentGST`)
+  now use pyGSTi's dedicated instrument metrics: half of
+  `instrument_diamonddist` and `instrument_infidelity`. Previously they
+  compared the sum of the instrument's members (its measurement-averaged
+  channel) to the target's, which ignores errors in how the outcomes are
+  assigned, so the reported values change.
 
 ### Deprecated
 

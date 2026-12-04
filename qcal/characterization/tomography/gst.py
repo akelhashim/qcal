@@ -10,7 +10,7 @@ Relevant code repos:
 import logging
 from collections.abc import Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from functools import cached_property
+from functools import cached_property, partial
 from typing import Any, Callable, Dict, List, Tuple
 
 import matplotlib.pyplot as plt
@@ -26,6 +26,7 @@ from pygsti.algorithms.fiducialpairreduction import (
     find_sufficient_fiducial_pairs_per_germ_greedy,
 )
 from pygsti.algorithms.fiducialselection import find_fiducials
+from pygsti.algorithms.gaugeopt import gaugeopt_to_target
 from pygsti.algorithms.germselection import find_germs
 from pygsti.circuits.circuit import Circuit
 from pygsti.data import DataSet
@@ -38,9 +39,17 @@ from pygsti.processors import QubitProcessorSpec
 from pygsti.protocols import StandardGST, StandardGSTDesign
 from pygsti.protocols.gst import ModelEstimateResults
 from pygsti.protocols.protocol import ProtocolData
+from pygsti.report.modelfunction import ModelFunction
 from pygsti.tools import ppvec_to_stdmx
 from pygsti.tools.internalgates import standard_gatename_unitaries
-from pygsti.tools.optools import fidelity, unitarity
+from pygsti.tools.optools import (
+    fidelity,
+    instrument_diamonddist,
+    instrument_infidelity,
+)
+from pygsti.tools.optools import unitarity as op_unitarity
+from scipy.stats import norm
+from uncertainties import UFloat, ufloat, unumpy
 
 from qcal.circuit import CircuitSet
 from qcal.config import Config
@@ -60,22 +69,82 @@ from qcal.utils import flatten, get_package_directory, save_init, save_to_pickle
 
 logger = logging.getLogger(__name__)
 
+# Gate metric for each mode and gate: a float, or a ufloat if the mode has
+# error bars.
+GateMetrics = Dict[str, Dict[str, float | UFloat]]
+
+# Gate metrics, each called as fn(target_op, op, basis).
+_GATE_METRICS = {
+    'avg_gate_infidelity': metrics.avg_gate_infidelity,
+    'diamond_norm': metrics.half_diamond_norm,
+    'eigenvalue_avg_gate_infidelity': metrics.eigenvalue_avg_gate_infidelity,
+    'eigenvalue_diamond_norm': metrics.eigenvalue_diamondnorm,
+    'eigenvalue_entanglement_infidelity': (
+        metrics.eigenvalue_entanglement_infidelity
+    ),
+    'entanglement_infidelity': metrics.entanglement_infidelity,
+    'jtrace_diff': metrics.jtrace_diff,
+}
+# pyGSTi's instrument metrics, each called as fn(instrument,
+# target_instrument, basis). Reported alongside the gates under the
+# matching gate metric name. (The lambda defers the lookup of the helper,
+# which is defined at the bottom of the module.)
+_INSTRUMENT_METRICS = {
+    'diamond_norm': lambda a, b, basis: _instrument_half_diamond_norm(
+        a, b, basis
+    ),
+    'entanglement_infidelity': instrument_infidelity,
+}
+# Every quantity that GST error bars are computed for.
+_ERROR_BAR_METRICS = (
+    *_GATE_METRICS, 'unitarity', 'ptm', 'state_prep_fidelity'
+)
+_ERROR_BAR_METHODS = ('hessian', 'bootstrap', 'parametric bootstrap')
+# Confidence level (%) whose two-sided interval is +/- 1 sigma (68.27%).
+_ONE_SIGMA_CONFIDENCE_LEVEL = 100 * (2 * norm.cdf(1) - 1)
+# Confidence level (%) of the Hessian confidence intervals in the HTML
+# report.
+_REPORT_CONFIDENCE_LEVEL = 95.0
+
 
 def GST(
-    qpu:            QPU,
-    config:         Config,
-    qubit_labels:   Sequence[int | Tuple[int]],
-    pspec:          QubitProcessorSpec | None = None,
-    target_model:   ExplicitOpModel | None = None,
-    prep_fiducials: Sequence[Circuit] | None = None,
-    meas_fiducials: Sequence[Circuit] | None = None,
-    germs:          Sequence[Circuit] | None = None,
-    circuit_depths: Sequence[int] = (1, 2, 4, 8, 16, 32, 64, 128, 256),
-    modes:          Tuple[str] = ('full TP','CPTPLND','Target','H+S','S'),
-    fpr:            bool = False,
+    qpu:              QPU,
+    config:           Config,
+    qubit_labels:     Sequence[int | Tuple[int]],
+    pspec:            QubitProcessorSpec | None = None,
+    target_model:     ExplicitOpModel | None = None,
+    prep_fiducials:   Sequence[Circuit] | None = None,
+    meas_fiducials:   Sequence[Circuit] | None = None,
+    germs:            Sequence[Circuit] | None = None,
+    circuit_depths:   Sequence[int] = (1, 2, 4, 8, 16, 32, 64, 128, 256),
+    modes:            Tuple[str] = ('full TP','CPTPLND','Target','H+S','S'),
+    fpr:              bool = False,
+    error_bar_method: str | None = None,
+    n_bootstrap:      int = 30,
     **kwargs
 ) -> Callable:
     """Gate Set Tomography.
+
+    Error bars on the estimated PTMs, gate metrics, and state-prep
+    fidelity are computed in ``analyze()`` when ``error_bar_method`` is
+    set. The metric properties (e.g. ``diamond_norm``) then hold
+    ``uncertainties.ufloat`` values, and ``ptm`` holds arrays of ufloats
+    (``uncertainties.unumpy``), whose ``std_dev`` is one standard
+    deviation (1 sigma), as ``uncertainties`` assumes. Modes without
+    error bars (the 'Target' mode, or all modes when
+    ``error_bar_method`` is None) hold plain floats and arrays.
+
+    - 'hessian': linear propagation of the Hessian-based confidence
+      region of the likelihood around each estimate (cheap). 95%
+      confidence intervals are also added to the HTML report; note
+      that these are wider than the 1-sigma ufloats (1.96 sigma).
+    - 'bootstrap': non-parametric bootstrap. The measured counts are
+      resampled ``n_bootstrap`` times and GST is refit to each resampled
+      dataset. Each error bar is the standard deviation over the refits.
+      Expensive: each sample is a full GST fit.
+    - 'parametric bootstrap': as 'bootstrap', but the counts are
+      simulated from each mode's own estimate and only that mode is
+      refit. Costs one GST fit per mode per sample.
 
     Args:
         qpu (QPU): custom QPU object.
@@ -110,6 +179,11 @@ def GST(
             - <model>: any key in the models_to_test argument
         fpr (bool, optional): whether to use Fiducial Pair Reduction
             (FPR). Defaults to False.
+        error_bar_method (str | None, optional): how to compute error
+            bars: 'hessian', 'bootstrap', 'parametric bootstrap', or
+            None for no error bars. Defaults to None.
+        n_bootstrap (int, optional): number of bootstrap samples. Only
+            used by the bootstrap methods. Defaults to 30.
 
     Returns:
         Callable: GST class instance.
@@ -121,21 +195,38 @@ def GST(
         @save_init
         def __init__(
             self,
-            config:         Config,
-            qubit_labels:   Sequence[int | Tuple[int]],
-            pspec:          QubitProcessorSpec | None = None,
-            target_model:   ExplicitOpModel | None = None,
-            prep_fiducials: Sequence[Circuit] | None = None,
-            meas_fiducials: Sequence[Circuit] | None = None,
-            germs:          Sequence[Circuit] | None = None,
-            circuit_depths: Sequence[int] = (1, 2, 4, 8, 16, 32, 64, 128, 256),
-            modes:          Tuple[str] = (
+            config:           Config,
+            qubit_labels:     Sequence[int | Tuple[int]],
+            pspec:            QubitProcessorSpec | None = None,
+            target_model:     ExplicitOpModel | None = None,
+            prep_fiducials:   Sequence[Circuit] | None = None,
+            meas_fiducials:   Sequence[Circuit] | None = None,
+            germs:            Sequence[Circuit] | None = None,
+            circuit_depths:   Sequence[int] = (
+                1, 2, 4, 8, 16, 32, 64, 128, 256
+            ),
+            modes:            Tuple[str] = (
                 'full TP', 'CPTPLND', 'Target', 'H+S', 'S'
             ),
-            fpr:            bool = False,
+            fpr:              bool = False,
+            error_bar_method: str | None = None,
+            n_bootstrap:      int = 30,
             **kwargs
         ) -> None:
             logger.info(f" pyGSTi version: {pygsti.__version__}\n")
+
+            if (
+                error_bar_method is not None
+                and error_bar_method not in _ERROR_BAR_METHODS
+            ):
+                raise ValueError(
+                    f"error_bar_method must be one of {_ERROR_BAR_METHODS} "
+                    f"or None. Got: {error_bar_method!r}"
+                )
+            if 'bootstrap' in (error_bar_method or '') and n_bootstrap < 2:
+                raise ValueError(
+                    f"n_bootstrap must be at least 2. Got: {n_bootstrap}"
+                )
 
             if len(circuit_depths) >= 2 and not np.allclose(
                 circuit_depths,
@@ -158,6 +249,8 @@ def GST(
             self._circuit_depths = circuit_depths
             self._modes = modes
             self._fpr = fpr
+            self._error_bar_method = error_bar_method
+            self._n_bootstrap = n_bootstrap
 
             self._protocol = None
             self._edesign = None
@@ -166,30 +259,35 @@ def GST(
             self._results = None
             self._circuits = None
             self._report = None
+            self._error_bars = {}
+            self._bootstrap_models = {}
 
             transpiler = kwargs.get('transpiler', PyGSTiTranspiler())
             kwargs.pop('transpiler', None)
             qpu.__init__(self, config=config, transpiler=transpiler, **kwargs)
 
         @cached_property
-        def avg_gate_infidelity(self) -> Dict[str, Dict[str, float]]:
+        def avg_gate_infidelity(self) -> GateMetrics:
             """Average gate infidelity for the gates in the gate set.
 
             Returns:
-                Dict[str, Dict[str, float]]: average gate infidelity for each
-                    gate in the gate set for each model.
+                Dict[str, Dict[str, float | UFloat]]: average gate infidelity
+                    for each gate in the gate set for each model. Values are
+                    ufloats for modes with error bars.
             """
-            infidelity = {}
-            for mode, model in self.models.items():
-                infidelity[mode] = {
-                    str(gate): metrics.avg_gate_infidelity(
-                        self.target_model.operations[gate].to_dense(),
-                        op.to_dense(),
-                        'pp'
-                    )
-                    for gate, op in model.operations.items()
-                }
-            return infidelity
+            return self._metric_by_mode('avg_gate_infidelity')
+
+        @property
+        def bootstrap_models(self) -> Dict[str, List[ExplicitOpModel]]:
+            """Gauge-optimized models refit to each bootstrap sample.
+
+            Empty unless ``error_bar_method`` is a bootstrap method.
+
+            Returns:
+                Dict[str, List[ExplicitOpModel]]: bootstrap models for each
+                    mode.
+            """
+            return self._bootstrap_models
 
         @property
         def circuit_depths(self) -> Sequence[int]:
@@ -219,46 +317,15 @@ def GST(
             return self._dataset
 
         @cached_property
-        def diamond_norm(self) -> Dict[str, Dict[str, float]]:
+        def diamond_norm(self) -> GateMetrics:
             """Diamond norm for the gates in the gate set.
 
             Returns:
-                Dict[str, Dict[str, float]]: diamond norm for each gate in the
-                    gate set for each model.
+                Dict[str, Dict[str, float | UFloat]]: diamond norm for each
+                    gate in the gate set for each model. Values are ufloats for
+                    modes with error bars.
             """
-            diamondnorm = {}
-            for mode, model in self.models.items():
-                dn_ops = {
-                    str(gate): metrics.half_diamond_norm(
-                        self.target_model.operations[gate].to_dense(),
-                        op.to_dense(),
-                        'pp'
-                    )
-                    for gate, op in model.operations.items()
-                }
-
-                instruments = getattr(model, 'instruments', {})
-                if instruments and hasattr(self.target_model, 'instruments'):
-                    dn_instr = {
-                        f'{instr}': metrics.half_diamond_norm(
-                            sum(
-                                effect.to_dense() for effect in effects.values()
-                            ),
-                            sum(
-                                self.target_model.instruments[
-                                    instr
-                                ][p].to_dense()
-                                for p in effects.keys()
-                            ),
-                            'pp'
-                        )
-                        for instr, effects in instruments.items()
-                    }
-                    diamondnorm[mode] = dn_ops | dn_instr
-                else:
-                    diamondnorm[mode] = dn_ops
-
-            return diamondnorm
+            return self._metric_by_mode('diamond_norm')
 
         @property
         def edesign(self) -> StandardGSTDesign | None:
@@ -270,106 +337,58 @@ def GST(
             return self._edesign
 
         @cached_property
-        def eigenvalue_avg_gate_infidelity(self) -> Dict[str, Dict[str, float]]:
+        def eigenvalue_avg_gate_infidelity(self) -> GateMetrics:
             """Eigenvalue average gate infidelity for the gates in the gate set.
 
             Returns:
-                Dict[str, Dict[str, float]]: eigenvalue average gate infidelity
-                    for each gate in the gate set for each model.
+                Dict[str, Dict[str, float | UFloat]]: eigenvalue average gate
+                    infidelity for each gate in the gate set for each model.
+                    Values are ufloats for modes with error bars.
             """
-            infidelity = {}
-            for mode, model in self.models.items():
-                infidelity[mode] = {
-                    str(gate): metrics.eigenvalue_avg_gate_infidelity(
-                        self.target_model.operations[gate].to_dense(),
-                        op.to_dense(),
-                        'pp'
-                    )
-                    for gate, op in model.operations.items()
-                }
-            return infidelity
+            return self._metric_by_mode('eigenvalue_avg_gate_infidelity')
 
         @cached_property
-        def eigenvalue_diamond_norm(self) -> Dict[str, Dict[str, float]]:
+        def eigenvalue_diamond_norm(self) -> GateMetrics:
             """Eigenvalue diamond norm for the gates in the gate set.
 
             Returns:
-                Dict[str, Dict[str, float]]: eigenvalue diamond norm for each
-                    gate in the gate set for each model.
+                Dict[str, Dict[str, float | UFloat]]: eigenvalue diamond norm
+                    for each gate in the gate set for each model. Values are
+                    ufloats for modes with error bars.
             """
-            diamondnorm = {}
-            for mode, model in self.models.items():
-                diamondnorm[mode] = {
-                    str(gate): metrics.eigenvalue_diamondnorm(
-                        self.target_model.operations[gate].to_dense(),
-                        op.to_dense(),
-                        'pp'
-                    )
-                    for gate, op in model.operations.items()
-                }
-            return diamondnorm
+            return self._metric_by_mode('eigenvalue_diamond_norm')
 
         @cached_property
-        def eigenvalue_entanglement_infidelity(self) -> (
-            Dict[str, Dict[str, float]]
-        ):
+        def eigenvalue_entanglement_infidelity(self) -> GateMetrics:
             """Eigenvalue entanglement infidelity for the gates in the gate set.
 
             Returns:
-                Dict[str, Dict[str, float]]: eigenvalue entanglement infidelity
-                    for each gate in the gate set for each model.
+                Dict[str, Dict[str, float | UFloat]]: eigenvalue entanglement
+                    infidelity for each gate in the gate set for each model.
+                    Values are ufloats for modes with error bars.
             """
-            infidelity = {}
-            for mode, model in self.models.items():
-                infidelity[mode] = {
-                    str(gate): metrics.eigenvalue_entanglement_infidelity(
-                        self.target_model.operations[gate].to_dense(),
-                        op.to_dense(),
-                        'pp'
-                    )
-                    for gate, op in model.operations.items()
-                }
-            return infidelity
+            return self._metric_by_mode('eigenvalue_entanglement_infidelity')
 
         @cached_property
-        def entanglement_infidelity(self) -> Dict[str, Dict[str, float]]:
+        def entanglement_infidelity(self) -> GateMetrics:
             """Entanglement infidelity for the gates in the gate set.
 
             Returns:
-                Dict[str, Dict[str, float]]: entanglement infidelity for each
-                    gate in the gate set for each model.
+                Dict[str, Dict[str, float | UFloat]]: entanglement infidelity
+                    for each gate in the gate set for each model. Values are
+                    ufloats for modes with error bars.
             """
-            infidelity = {}
-            for mode, model in self.models.items():
-                ei_ops = {
-                    str(gate): metrics.entanglement_infidelity(
-                        self.target_model.operations[gate].to_dense(),
-                        op.to_dense(),
-                        'pp'
-                    )
-                    for gate, op in model.operations.items()
-                }
+            return self._metric_by_mode('entanglement_infidelity')
 
-                instruments = getattr(model, 'instruments', {})
-                if instruments and hasattr(self.target_model, 'instruments'):
-                    ei_instr = {
-                        f'{instr}': metrics.entanglement_infidelity(
-                            sum(
-                                effect.to_dense() for effect in effects.values()
-                            ),
-                            sum(
-                              self.target_model.instruments[instr][p].to_dense()
-                              for p in effects.keys()
-                            ),
-                            'pp'
-                        )
-                        for instr, effects in instruments.items()
-                    }
-                    infidelity[mode] = ei_ops | ei_instr
-                else:
-                    infidelity[mode] = ei_ops
+        @property
+        def error_bar_method(self) -> str | None:
+            """Method used to compute the error bars.
 
-            return infidelity
+            Returns:
+                str | None: 'hessian', 'bootstrap', 'parametric bootstrap',
+                    or None.
+            """
+            return self._error_bar_method
 
         @property
         def germs(self) -> Sequence[Circuit] | None:
@@ -381,24 +400,15 @@ def GST(
             return self._germs
 
         @cached_property
-        def jtrace_diff(self) -> Dict[str, Dict[str, float]]:
+        def jtrace_diff(self) -> GateMetrics:
             """Jamiolkowski trace distance for the gates in the gate set.
 
             Returns:
-                Dict[str, Dict[str, float]]: Jamiolkowski trace distance for
-                    each gate in the gate set for each model.
+                Dict[str, Dict[str, float | UFloat]]: Jamiolkowski trace
+                    distance for each gate in the gate set for each model.
+                    Values are ufloats for modes with error bars.
             """
-            jtrace_diff = {}
-            for mode, model in self.models.items():
-                jtrace_diff[mode] = {
-                    str(gate): metrics.jtrace_diff(
-                        self.target_model.operations[gate].to_dense(),
-                        op.to_dense(),
-                        'pp'
-                    )
-                    for gate, op in model.operations.items()
-                }
-            return jtrace_diff
+            return self._metric_by_mode('jtrace_diff')
 
         @property
         def meas_fiducials(self) -> Sequence[Circuit] | None:
@@ -455,12 +465,13 @@ def GST(
             return self._prep_fiducials
 
         @property
-        def process_infidelity(self) -> Dict[str, Dict[str, float]]:
+        def process_infidelity(self) -> GateMetrics:
             """Process infidelity for the gates in the gate set.
 
             Returns:
-                Dict[str, Dict[str, float]]: process infidelity for each
-                    gate in the gate set for each model.
+                Dict[str, Dict[str, float | UFloat]]: process infidelity for
+                    each gate in the gate set for each model. Values are
+                    ufloats for modes with error bars.
             """
             return self.entanglement_infidelity
 
@@ -484,27 +495,12 @@ def GST(
 
             Returns:
                 Dict[str, Dict[str, NDArray]]: PTM for each gate in the gate
-                    set for each fitted model.
+                    set for each fitted model. For modes with error bars,
+                    each PTM is an array of ufloats (use
+                    ``unumpy.nominal_values`` and ``unumpy.std_devs`` to
+                    split it).
             """
-            ptm = {}
-            for mode, model in self.models.items():
-                ptm_ops = {
-                    str(gate): op.to_dense()
-                    for gate, op in model.operations.items()
-                }
-
-                instruments = getattr(model, 'instruments', {})
-                if instruments:
-                    ptm_instr = {
-                        f'{instr}.{p}': effect.to_dense()
-                        for instr, effects in instruments.items()
-                        for p, effect in effects.items()
-                    }
-                    ptm[mode] = ptm_ops | ptm_instr
-                else:
-                    ptm[mode] = ptm_ops
-
-            return ptm
+            return self._metric_by_mode('ptm')
 
         @property
         def qubits(self) -> List[int]:
@@ -538,19 +534,14 @@ def GST(
             }
 
         @cached_property
-        def state_prep_fidelity(self) -> Dict[str, float]:
+        def state_prep_fidelity(self) -> Dict[str, float | UFloat]:
             """State fidelity for the initial state rho_0.
 
             Returns:
-                Dict[str, float]: state fidelity for each model.
+                Dict[str, float | UFloat]: state fidelity for each model.
+                    Values are ufloats for modes with error bars.
             """
-            return {
-                mode: fidelity(
-                    ppvec_to_stdmx(self._target_model.prep.to_dense()),
-                    ppvec_to_stdmx(model.prep.to_dense()),
-                )
-                for mode, model in self.models.items()
-            }
+            return self._metric_by_mode('state_prep_fidelity')
 
         @property
         def target_model(self) -> ExplicitOpModel | None:
@@ -562,20 +553,202 @@ def GST(
             return self._target_model
 
         @cached_property
-        def unitarity(self) -> Dict[str, float]:
+        def unitarity(self) -> GateMetrics:
             """Unitarity for each gate in the gate set.
 
             Returns:
-                Dict[str, Dict[str, float]]: unitarity for each gate in
-                    the gate set for each model.
+                Dict[str, Dict[str, float | UFloat]]: unitarity for each gate
+                    in the gate set for each model. Values are ufloats for
+                    modes with error bars.
             """
-            uni = {}
-            for mode, model in self.models.items():
-                uni[mode] = {
-                    str(gate): unitarity(op.to_dense())
-                    for gate, op in model.operations.items()
-                }
-            return uni
+            return self._metric_by_mode('unitarity')
+
+        def _metric_by_mode(self, name: str) -> Dict[str, Any]:
+            """Evaluate a metric on the estimated model of each mode.
+
+            Args:
+                name (str): metric name, e.g. 'diamond_norm'.
+
+            Returns:
+                Dict[str, Any]: metric values for each mode, as ufloats
+                    (or arrays of ufloats) for modes with error bars.
+            """
+            errors = self._error_bars.get(name, {})
+            return {
+                mode: _with_errors(
+                    _metric_values(name, model, self._target_model),
+                    errors.get(mode)
+                )
+                for mode, model in self.models.items()
+            }
+
+        def _compute_error_bars(self) -> None:
+            """Compute error bars with ``self._error_bar_method``.
+
+            A failure for one mode is logged and that mode is skipped, so
+            that a failed error bar computation never discards the GST
+            estimates.
+            """
+            fit_modes = [mode for mode in self._modes if mode != 'Target']
+            logger.info(f" Computing {self._error_bar_method} error bars...")
+            if self._error_bar_method == 'hessian':
+                self._error_bars = self._hessian_error_bars(fit_modes)
+            else:
+                self._error_bars = self._bootstrap_error_bars(fit_modes)
+
+        def _hessian_error_bars(
+            self, fit_modes: Sequence[str]
+        ) -> Dict[str, Dict[str, Any]]:
+            """Error bars from the Hessian of the log-likelihood.
+
+            Adds a confidence region factory to each estimate of
+            ``self._results``, so that the HTML report includes confidence
+            intervals as well. The returned error bars are 1 sigma.
+
+            Args:
+                fit_modes (Sequence[str]): modes to compute error bars for.
+
+            Returns:
+                Dict[str, Dict[str, Any]]: error bars for each quantity in
+                    ``_ERROR_BAR_METRICS``, for each mode.
+            """
+            error_bars = {name: {} for name in _ERROR_BAR_METRICS}
+            for mode in fit_modes:
+                try:
+                    estimate = self._results.estimates[mode]
+                    crf = estimate.add_confidence_region_factory(
+                        'stdgaugeopt', 'final'
+                    )
+                    crf.compute_hessian()
+                    crf.project_hessian('intrinsic error', verbosity=0)
+                    # 1-sigma view; the report makes its own view at
+                    # _REPORT_CONFIDENCE_LEVEL.
+                    view = crf.view(_ONE_SIGMA_CONFIDENCE_LEVEL)
+                    for name in _ERROR_BAR_METRICS:
+                        fns = _metric_model_functions(
+                            name, self.models[mode], self._target_model
+                        )
+                        errors = {
+                            label: metrics.evaluate(fn, view).errorbar
+                            for label, fn in fns.items()
+                        }
+                        error_bars[name][mode] = (
+                            next(iter(errors.values()))
+                            if name == 'state_prep_fidelity' else errors
+                        )
+                except Exception:
+                    logger.exception(
+                        f" Hessian error bars failed for mode '{mode}'!"
+                    )
+            return error_bars
+
+        def _bootstrap_error_bars(
+            self, fit_modes: Sequence[str]
+        ) -> Dict[str, Dict[str, Any]]:
+            """Error bars from refitting GST to bootstrapped datasets.
+
+            For 'bootstrap', each sample resamples the measured counts and
+            refits all modes at once. For 'parametric bootstrap', each
+            sample simulates counts from each mode's estimate and refits
+            only that mode. Refits that did not converge are discarded
+            (see ``_refit_converged``). Following pyGSTi's
+            ``drivers.gauge_optimize_models``, the refits of each mode are
+            then gauge-optimized to that mode's estimate, with the SPAM
+            weight that minimizes their spread (see
+            ``_gauge_optimize_to_estimate``).
+
+            Args:
+                fit_modes (Sequence[str]): modes to compute error bars for.
+
+            Returns:
+                Dict[str, Dict[str, Any]]: error bars for each quantity in
+                    ``_ERROR_BAR_METRICS``, for each mode.
+            """
+            parametric = self._error_bar_method == 'parametric bootstrap'
+            groups = (
+                [(mode,) for mode in fit_modes] if parametric
+                else [tuple(fit_modes)]
+            )
+            rng = np.random.default_rng()
+            self._bootstrap_models = {mode: [] for mode in fit_modes}
+            for i in range(self._n_bootstrap):
+                logger.info(
+                    f" Bootstrap sample {i + 1}/{self._n_bootstrap}..."
+                )
+                for modes in groups:
+                    try:
+                        dataset = _resample_dataset(
+                            self._dataset,
+                            rng,
+                            self.models[modes[0]] if parametric else None
+                        )
+                        results = StandardGST(
+                            modes=modes,
+                            target_model=self._target_model,
+                            verbosity=0
+                        ).run(
+                            ProtocolData(self._edesign, dataset),
+                            disable_checkpointing=True
+                        )
+                        for mode in modes:
+                            refit = results.estimates[mode].models[
+                                'stdgaugeopt'
+                            ]
+                            if _refit_converged(
+                                refit, self.models[mode], dataset
+                            ):
+                                self._bootstrap_models[mode].append(refit)
+                            else:
+                                logger.warning(
+                                    f" Bootstrap refit {i + 1} of mode "
+                                    f"'{mode}' did not converge (it fits "
+                                    "its data worse than the original "
+                                    "estimate does); discarding it."
+                                )
+                    except Exception:
+                        logger.exception(
+                            f" Bootstrap refit {i + 1} failed for modes "
+                            f"{modes}!"
+                        )
+
+            error_bars = {name: {} for name in _ERROR_BAR_METRICS}
+            for mode, models in self._bootstrap_models.items():
+                if len(models) < 2:
+                    logger.warning(
+                        f" Fewer than 2 bootstrap refits succeeded for mode "
+                        f"'{mode}'; skipping its error bars."
+                    )
+                    continue
+                try:
+                    models, spam_weight = _gauge_optimize_to_estimate(
+                        models, self.models[mode], mode
+                    )
+                except Exception:
+                    logger.exception(
+                        f" Gauge-optimizing the bootstrap models to the "
+                        f"estimate failed for mode '{mode}'!"
+                    )
+                    continue
+                logger.info(
+                    f" Mode '{mode}': bootstrap models gauge-optimized to "
+                    f"the estimate with SPAM weight {spam_weight:.3g}."
+                )
+                self._bootstrap_models[mode] = models
+                for name in _ERROR_BAR_METRICS:
+                    samples = [
+                        _metric_values(name, model, self._target_model)
+                        for model in models
+                    ]
+                    if name == 'state_prep_fidelity':
+                        error_bars[name][mode] = np.std(samples, ddof=1)
+                    else:
+                        error_bars[name][mode] = {
+                            label: np.std(
+                                [s[label] for s in samples], axis=0, ddof=1
+                            )
+                            for label in samples[0]
+                        }
+            return error_bars
 
         def _try_load_edesign(self) -> StandardGSTDesign | None:
             """Hook for subclasses to load a pre-generated edesign.
@@ -703,6 +876,9 @@ def GST(
                 checkpoint_path=self._data_manager._save_path
                 + 'gst_checkpoints/checkpoint' if Settings.save_data else None
             )
+            if self._error_bar_method is not None:
+                self._compute_error_bars()
+
             if Settings.save_data:
                 save_to_pickle(
                     self._results, self._data_manager._save_path + 'results'
@@ -711,6 +887,10 @@ def GST(
                 self._report = pygsti.report.construct_standard_report(
                     self._results,
                     title="GST Report",
+                    confidence_level=(
+                        _REPORT_CONFIDENCE_LEVEL
+                        if self._error_bar_method == 'hessian' else None
+                    ),
                     verbosity=2
                 )
                 self._report.write_html(
@@ -754,8 +934,7 @@ def GST(
                 fig.suptitle(model, fontsize=15)
 
                 # Plotly plot
-                ei = self.entanglement_infidelity[model]
-                dn = self.diamond_norm[model]
+                titles = [self._plot_title(model, gate) for gate in gates]
                 pfig = make_subplots(
                     rows=nrows,
                     cols=ncols,
@@ -763,9 +942,8 @@ def GST(
                     vertical_spacing=0.15,
                     horizontal_spacing=0.05,
                     subplot_titles=[
-                        f"{gate}<br>Proc. Inf. = {ei[gate.split('.')[0]]:.3f}, "
-                        f"Diam. Norm = {dn[gate.split('.')[0]]:.3f}"
-                        for gate in gates
+                        f"{gate}<br>{title}"
+                        for gate, title in zip(gates, titles, strict=True)
                     ]
                 )
                 pfig.update_annotations(font_size=12, yshift=5)
@@ -785,7 +963,9 @@ def GST(
 
                         if k < len(gates):
                             gate = gates[k]
-                            ptm = ptms[k]
+                            # Arrays of ufloats for modes with error bars
+                            has_errors = ptms[k].dtype == object
+                            ptm = unumpy.nominal_values(ptms[k])
 
                             # Matplotlib plot
                             im = ax.imshow(ptm, cmap='RdBu', vmin=-1, vmax=1)
@@ -816,23 +996,26 @@ def GST(
                                         va='center',
                                         color='w' if abs(value) > 0.5 else 'k'
                                     )
-                            inf = self.entanglement_infidelity[model][
-                                gate.split('.')[0]
-                            ]
-                            dn = self.diamond_norm[model][gate.split('.')[0]]
-                            ax.set_title(
-                                f'{gate}\n'
-                                f'Proc. Inf. = {inf:.3f}, '
-                                f'Diam. Norm = {dn:.3f}'
-                            )
+                            ax.set_title(f'{gate}\n{titles[k]}')
 
                             # Plotly plot
+                            hover = {}
+                            if has_errors:
+                                hover = {
+                                    'customdata': unumpy.std_devs(ptms[k]),
+                                    'hovertemplate': (
+                                        '%{y}, %{x}: %{z:.4f} '
+                                        '± %{customdata:.4f}'
+                                        '<extra></extra>'
+                                    ),
+                                }
                             pfig.add_trace(
                                 go.Heatmap(
                                     z=ptm,
                                     x=basis_state[ptm.shape[0]],
                                     y=basis_state[ptm.shape[1]],
                                     coloraxis="coloraxis",
+                                    **hover
                                 ),
                                 row=i + 1,
                                 col=j + 1
@@ -890,6 +1073,34 @@ def GST(
                     fig.savefig(save_path + f"{model.replace(' ', '')}.svg")
                 plt.close(fig)
 
+        def _plot_title(self, mode: str, gate: str) -> str:
+            """Process infidelity and diamond norm of a gate for plotting.
+
+            Args:
+                mode (str): GST mode.
+                gate (str): gate label, or '<instrument>.<outcome>' for a
+                    quantum instrument member.
+
+            Returns:
+                str: e.g. 'Proc. Inf. = 0.012 ± 0.001, Diam. Norm = 0.071
+                    ± 0.002', without the ± terms if there are no error
+                    bars.
+            """
+            label = gate.split('.')[0]
+            parts = []
+            for name, short in (
+                ('entanglement_infidelity', 'Proc. Inf.'),
+                ('diamond_norm', 'Diam. Norm'),
+            ):
+                value = getattr(self, name)[mode][label]
+                if isinstance(value, UFloat):
+                    parts.append(
+                        f'{short} = {value.n:.3f} ± {value.s:.3f}'
+                    )
+                else:
+                    parts.append(f'{short} = {value:.3f}')
+            return ', '.join(parts)
+
         def final(self) -> None:
             """Final method."""
             print(f"\nRuntime: {repr(self._runtime)[8:]}\n")
@@ -914,23 +1125,27 @@ def GST(
         circuit_depths=circuit_depths,
         modes=modes,
         fpr=fpr,
+        error_bar_method=error_bar_method,
+        n_bootstrap=n_bootstrap,
         **kwargs
     )
 
 
 def SimultaneousGST(
-    qpu:            QPU,
-    config:         Config,
-    qubit_labels:   Sequence[int | Tuple[int]],
-    pspec:          Dict[int | Tuple[int], QubitProcessorSpec] | None = None,
-    target_model:   Dict[int | Tuple[int], ExplicitOpModel] | None = None,
-    prep_fiducials: Dict[int | Tuple[int], Sequence[Circuit]] | None = None,
-    meas_fiducials: Dict[int | Tuple[int], Sequence[Circuit]] | None = None,
-    germs:          Dict[int | Tuple[int], Sequence[Circuit]] | None = None,
-    circuit_depths: Sequence[int] = (1, 2, 4, 8, 16, 32, 64, 128, 256),
-    modes:          Tuple[str] = ('full TP','CPTPLND','Target','H+S','S'),
-    fpr:            bool = False,
-    gst_factory:    Callable | None = None,
+    qpu:              QPU,
+    config:           Config,
+    qubit_labels:     Sequence[int | Tuple[int]],
+    pspec:            Dict[int | Tuple[int], QubitProcessorSpec] | None = None,
+    target_model:     Dict[int | Tuple[int], ExplicitOpModel] | None = None,
+    prep_fiducials:   Dict[int | Tuple[int], Sequence[Circuit]] | None = None,
+    meas_fiducials:   Dict[int | Tuple[int], Sequence[Circuit]] | None = None,
+    germs:            Dict[int | Tuple[int], Sequence[Circuit]] | None = None,
+    circuit_depths:   Sequence[int] = (1, 2, 4, 8, 16, 32, 64, 128, 256),
+    modes:            Tuple[str] = ('full TP','CPTPLND','Target','H+S','S'),
+    fpr:              bool = False,
+    gst_factory:      Callable | None = None,
+    error_bar_method: str | None = None,
+    n_bootstrap:      int = 30,
     **kwargs
 ) -> Callable:
     """Simultaneous Gate Set Tomography.
@@ -975,6 +1190,15 @@ def SimultaneousGST(
             - <model>: any key in the models_to_test argument
         fpr (bool, optional): whether to use Fiducial Pair Reduction
             (FPR). Defaults to False.
+        gst_factory (Callable | None, optional): factory used to create
+            the GST object for each qubit label. Defaults to None
+            (``GST``).
+        error_bar_method (str | None, optional): how to compute error
+            bars for each qubit label: 'hessian', 'bootstrap',
+            'parametric bootstrap', or None. See ``GST``. Defaults to
+            None.
+        n_bootstrap (int, optional): number of bootstrap samples. Only
+            used by the bootstrap methods. Defaults to 30.
 
     Returns:
         Callable: SimultaneousGST class instance.
@@ -986,29 +1210,33 @@ def SimultaneousGST(
         @save_init
         def __init__(
             self,
-            config:         Config,
-            qubit_labels:   Sequence[int | Tuple[int]],
-            pspec:          (
+            config:           Config,
+            qubit_labels:     Sequence[int | Tuple[int]],
+            pspec:            (
                 Dict[int | Tuple[int], QubitProcessorSpec] | None
             ) = None,
-            target_model:   (
+            target_model:     (
                 Dict[int | Tuple[int], ExplicitOpModel] | None
             ) = None,
-            prep_fiducials: (
+            prep_fiducials:   (
                 Dict[int | Tuple[int], Sequence[Circuit]] | None
             ) = None,
-            meas_fiducials: (
+            meas_fiducials:   (
                 Dict[int | Tuple[int], Sequence[Circuit]] | None
             ) = None,
-            germs:          (
+            germs:            (
                 Dict[int | Tuple[int], Sequence[Circuit]] | None
             ) = None,
-            circuit_depths: Sequence[int] = (1, 2, 4, 8, 16, 32, 64, 128, 256),
-            modes:          Tuple[str] = (
+            circuit_depths:   Sequence[int] = (
+                1, 2, 4, 8, 16, 32, 64, 128, 256
+            ),
+            modes:            Tuple[str] = (
                 'full TP', 'CPTPLND', 'Target', 'H+S', 'S'
             ),
-            fpr:            bool = False,
-            gst_factory:    Callable | None = None,
+            fpr:              bool = False,
+            gst_factory:      Callable | None = None,
+            error_bar_method: str | None = None,
+            n_bootstrap:      int = 30,
             **kwargs
         ) -> None:
             self._qubit_labels = qubit_labels
@@ -1051,6 +1279,8 @@ def SimultaneousGST(
                     circuit_depths=self._circuit_depths,
                     modes=self._modes,
                     fpr=self._fpr,
+                    error_bar_method=error_bar_method,
+                    n_bootstrap=n_bootstrap,
                     **kwargs
                 )
 
@@ -1075,6 +1305,10 @@ def SimultaneousGST(
         @property
         def avg_gate_infidelity(self) -> Dict[Any, Any]:
             return self._gst_property_by_qubit_label('avg_gate_infidelity')
+
+        @property
+        def bootstrap_models(self) -> Dict[Any, Any]:
+            return self._gst_property_by_qubit_label('bootstrap_models')
 
         @property
         def circuit_depths(self) -> Sequence[int]:
@@ -1299,6 +1533,8 @@ def SimultaneousGST(
         modes=modes,
         fpr=fpr,
         gst_factory=gst_factory,
+        error_bar_method=error_bar_method,
+        n_bootstrap=n_bootstrap,
         **kwargs
     )
 
@@ -1996,7 +2232,6 @@ def QuantumInstrumentGST(
     ) = None,
     circuit_depths: Sequence[int] = (1,),
     modes:          Tuple[str] = ('Target', 'full TP'),
-    # fpr:            bool = False,
     **kwargs
 ) -> Callable:
     """Quantum Instrument Gate Set Tomography.
@@ -2045,7 +2280,6 @@ def QuantumInstrumentGST(
             germs=germs,
             circuit_depths=circuit_depths,
             modes=modes,
-            # fpr=fpr,
             **kwargs
         ))
     else:
@@ -2060,7 +2294,6 @@ def QuantumInstrumentGST(
             germs=germs,
             circuit_depths=circuit_depths,
             modes=modes,
-            # fpr=fpr,
             **kwargs
         ))
 
@@ -2089,7 +2322,6 @@ def QuantumInstrumentGST(
             ) = None,
             circuit_depths: Sequence[int] = (1,),
             modes:          Tuple[str] = ('Target', 'full TP'),
-            # fpr:            bool = False,
             **kwargs
         ) -> None:
             if len(circuit_depths) > 1 or circuit_depths[0] != 1:
@@ -2294,6 +2526,443 @@ def QuantumInstrumentGST(
         germs=germs,
         circuit_depths=circuit_depths,
         modes=modes,
-        # fpr=fpr,
         **kwargs
     )
+
+
+def _metric_values(
+    name: str, model: ExplicitOpModel, target: ExplicitOpModel
+) -> Dict[str, float | NDArray] | float:
+    """Evaluate a GST metric on every gate (and instrument) of a model.
+
+    Example:
+        >>> from pygsti.modelpacks import smq1Q_XYI
+        >>> target = smq1Q_XYI.target_model()
+        >>> noisy = target.depolarize(op_noise=0.01)
+        >>> ei = _metric_values('entanglement_infidelity', noisy, target)
+        >>> {gate: round(float(v), 6) for gate, v in ei.items()}
+        {'[]': 0.0075, 'Gxpi2:0': 0.0075, 'Gypi2:0': 0.0075}
+        >>> _metric_values('ptm', noisy, target)['Gxpi2:0'].shape
+        (4, 4)
+        >>> f = _metric_values('state_prep_fidelity', noisy, target)
+        >>> round(float(f), 6)
+        1.0
+
+    Args:
+        name (str): one of ``_ERROR_BAR_METRICS``.
+        model (ExplicitOpModel): estimated model.
+        target (ExplicitOpModel): target model.
+
+    Returns:
+        Dict[str, float | NDArray] | float: value for each gate label
+            (and instrument, for instrument metrics and PTMs), or a single
+            float for 'state_prep_fidelity'.
+    """
+    values = {
+        label: fn(model)
+        for label, (_, fn) in _metric_label_functions(
+            name, model, target
+        ).items()
+    }
+    if name == 'state_prep_fidelity':
+        return next(iter(values.values()))
+    return values
+
+
+def _with_errors(values: Any, errors: Any) -> Any:
+    """Attach error bars to metric values as ufloats.
+
+    ``values`` and ``errors`` have the same structure: a float, an array
+    (e.g. a PTM), or a dict of these. Floats become ``ufloat``s and arrays
+    become arrays of ufloats. Values with no error (``errors`` is None)
+    are returned unchanged.
+
+    Example:
+        >>> v = _with_errors({'Gx': 0.0123, 'Gy': 0.02}, {'Gx': 0.0011})
+        >>> v['Gx'], v['Gy']
+        (0.0123+/-0.0011, 0.02)
+        >>> ptm = _with_errors(np.eye(2), np.full((2, 2), 0.01))
+        >>> ptm.shape, unumpy.std_devs(ptm)[0, 1]
+        ((2, 2), np.float64(0.01))
+
+    Args:
+        values (Any): metric values.
+        errors (Any): error bars, or None.
+
+    Returns:
+        Any: values with error bars attached.
+    """
+    if errors is None:
+        return values
+    if isinstance(values, dict):
+        return {
+            key: _with_errors(value, errors.get(key))
+            for key, value in values.items()
+        }
+    if isinstance(values, np.ndarray):
+        return unumpy.uarray(values, errors)
+    return ufloat(values, errors)
+
+
+def _metric_model_functions(
+    name: str, model: ExplicitOpModel, target: ExplicitOpModel
+) -> Dict[str, ModelFunction]:
+    """pyGSTi ModelFunctions for a GST metric, for Hessian error bars.
+
+    Each function depends only on the parameters of its own gate,
+    instrument, or state prep, so that the finite-difference gradient
+    only varies those parameters. Diamond norms of gates use pyGSTi's
+    ``HalfDiamondNorm``, whose gradient avoids one SDP per parameter.
+
+    Args:
+        name (str): one of ``_ERROR_BAR_METRICS``.
+        model (ExplicitOpModel): estimated model (the center of the
+            confidence region).
+        target (ExplicitOpModel): target model.
+
+    Returns:
+        Dict[str, ModelFunction]: a ModelFunction for each label returned
+            by ``_metric_values``. 'state_prep_fidelity' has a single
+            entry keyed by the state prep label.
+    """
+    functions = {}
+    for label, (dependency, fn) in _metric_label_functions(
+        name, model, target
+    ).items():
+        if (
+            name == 'diamond_norm'
+            and dependency[0] == 'gate'
+            and hasattr(metrics, 'HalfDiamondNorm')  # requires cvxpy
+        ):
+            functions[label] = metrics.HalfDiamondNorm(
+                model, target, dependency[1]
+            )
+        else:
+            functions[label] = _LabelFunction(model, dependency, fn)
+    return functions
+
+
+class _LabelFunction(ModelFunction):
+    """ModelFunction wrapping ``fn(model)`` with a single dependency.
+
+    Args:
+        model (ExplicitOpModel): model at which the function is centered.
+        dependency (Tuple[str, Any]): (type, label) of the model member
+            the function depends on, e.g. ``('gate', Label('Gxpi2', 0))``.
+        fn (Callable): function of a model.
+    """
+
+    def __init__(
+        self,
+        model:      ExplicitOpModel,
+        dependency: Tuple[str, Any],
+        fn:         Callable[[ExplicitOpModel], Any]
+    ) -> None:
+        self._fn = fn
+        ModelFunction.__init__(self, model, [dependency])
+
+    def evaluate(self, model: ExplicitOpModel) -> Any:
+        """Evaluate the function at ``model``.
+
+        Args:
+            model (ExplicitOpModel): model to evaluate at.
+
+        Returns:
+            Any: function value.
+        """
+        return self._fn(model)
+
+
+def _metric_label_functions(
+    name: str, model: ExplicitOpModel, target: ExplicitOpModel
+) -> Dict[str, Tuple[Tuple[str, Any], Callable[[ExplicitOpModel], Any]]]:
+    """Per-label functions that evaluate a GST metric.
+
+    The functions take the model to evaluate at, so that they can be
+    evaluated on bootstrap models or on models near ``model`` (for
+    finite-difference gradients). ``model`` only sets which labels exist.
+    Gate metrics are called as ``metric(target_op, op, 'pp')``, and
+    instrument metrics as ``metric(instrument, target_instrument, 'pp')``
+    (see ``_INSTRUMENT_METRICS``).
+
+    Example:
+        >>> from pygsti.modelpacks import smq1Q_XYI
+        >>> target = smq1Q_XYI.target_model()
+        >>> fns = _metric_label_functions('unitarity', target, target)
+        >>> dependency, fn = fns['Gxpi2:0']
+        >>> dependency[0], str(dependency[1])
+        ('gate', 'Gxpi2:0')
+        >>> round(float(fn(target.depolarize(op_noise=0.1))), 6)
+        0.81
+
+    Args:
+        name (str): one of ``_ERROR_BAR_METRICS``.
+        model (ExplicitOpModel): model whose labels are used.
+        target (ExplicitOpModel): target model.
+
+    Returns:
+        Dict[str, Tuple[Tuple[str, Any], Callable[[ExplicitOpModel], Any]]]:
+            for each label, the (type, label) of the model member the
+            metric depends on and a function of a model that evaluates it.
+    """
+    if name == 'state_prep_fidelity':
+        prep_label = next(iter(model.preps))
+        rho_target = ppvec_to_stdmx(target.prep.to_dense())
+        return {
+            str(prep_label): (
+                ('prep', prep_label),
+                lambda m: fidelity(
+                    rho_target, ppvec_to_stdmx(m.prep.to_dense())
+                )
+            )
+        }
+
+    functions = {}
+    for gl in model.operations:
+        if name == 'ptm':
+            fn = partial(_dense_op, gl=gl)
+        elif name == 'unitarity':
+            fn = partial(_op_unitarity, gl=gl)
+        else:
+            fn = partial(
+                _op_metric,
+                metric=_GATE_METRICS[name],
+                target_op=target.operations[gl].to_dense(),
+                gl=gl
+            )
+        functions[str(gl)] = (('gate', gl), fn)
+
+    instruments = getattr(model, 'instruments', {})
+    if name == 'ptm':
+        for instr, effects in instruments.items():
+            for p in effects:
+                functions[f'{instr}.{p}'] = (
+                    ('instrument', instr),
+                    partial(_dense_instrument_member, instr=instr, p=p)
+                )
+    elif name in _INSTRUMENT_METRICS:
+        for instr in instruments:
+            if instr not in getattr(target, 'instruments', {}):
+                continue
+            functions[str(instr)] = (
+                ('instrument', instr),
+                partial(
+                    _instrument_metric,
+                    metric=_INSTRUMENT_METRICS[name],
+                    target_instrument=target.instruments[instr],
+                    instr=instr
+                )
+            )
+    return functions
+
+
+def _dense_op(model: ExplicitOpModel, gl: Any) -> NDArray:
+    """PTM of gate ``gl`` of ``model``."""
+    return model.operations[gl].to_dense()
+
+
+def _op_unitarity(model: ExplicitOpModel, gl: Any) -> float:
+    """Unitarity of gate ``gl`` of ``model``."""
+    return op_unitarity(model.operations[gl].to_dense())
+
+
+def _op_metric(
+    model:     ExplicitOpModel,
+    metric:    Callable,
+    target_op: NDArray,
+    gl:        Any
+) -> float:
+    """``metric(target_op, op, 'pp')`` for gate ``gl`` of ``model``."""
+    return metric(target_op, model.operations[gl].to_dense(), 'pp')
+
+
+def _dense_instrument_member(
+    model: ExplicitOpModel, instr: Any, p: str
+) -> NDArray:
+    """PTM of member ``p`` of instrument ``instr`` of ``model``."""
+    return model.instruments[instr][p].to_dense()
+
+
+def _instrument_half_diamond_norm(
+    a: Instrument, b: Instrument, mx_basis: str
+) -> float:
+    """Half the diamond distance between two instruments.
+
+    pyGSTi's ``instrument_diamonddist`` returns the full diamond
+    distance; halving it puts instruments on the same scale as the
+    gates' ``half_diamond_norm`` in ``GST.diamond_norm``.
+
+    Args:
+        a (Instrument): first instrument.
+        b (Instrument): second instrument.
+        mx_basis (str): basis of the instruments, e.g. 'pp'.
+
+    Returns:
+        float: half the diamond distance.
+    """
+    return 0.5 * instrument_diamonddist(a, b, mx_basis)
+
+
+def _instrument_metric(
+    model:             ExplicitOpModel,
+    metric:            Callable,
+    target_instrument: Instrument,
+    instr:             Any
+) -> float:
+    """``metric(instrument, target_instrument, 'pp')`` for ``instr``.
+
+    Args:
+        model (ExplicitOpModel): model containing instrument ``instr``.
+        metric (Callable): instrument metric, called as
+            ``metric(a, b, 'pp')`` with pyGSTi Instruments.
+        target_instrument (Instrument): target instrument.
+        instr (Any): instrument label.
+
+    Returns:
+        float: metric value.
+    """
+    return metric(model.instruments[instr], target_instrument, 'pp')
+
+
+def _refit_converged(
+    refit:    ExplicitOpModel,
+    estimate: ExplicitOpModel,
+    dataset:  DataSet
+) -> bool:
+    """Whether a bootstrap refit reached the maximum of its likelihood.
+
+    The original estimate is in the same model class as the refit, so
+    it is a candidate solution for the refit's (bootstrap) dataset. A
+    refit that explains its dataset worse than the estimate does has not
+    found the maximum likelihood, i.e. its optimizer got stuck. pyGSTi's
+    CPTPLND fit does this occasionally (e.g. returning an idle with
+    infidelity 0.5), and a single such refit inflates the bootstrap
+    error bars by orders of magnitude.
+
+    Args:
+        refit (ExplicitOpModel): model fit to ``dataset``.
+        estimate (ExplicitOpModel): original GST estimate, of the same
+            mode as ``refit``.
+        dataset (DataSet): bootstrap dataset ``refit`` was fit to.
+
+    Returns:
+        bool: True unless the refit's log-likelihood on ``dataset`` is
+            below the estimate's (beyond a small numerical tolerance).
+    """
+    circuits = list(dataset.keys())
+    logl_refit = pygsti.tools.logl(refit, dataset, circuits)
+    logl_estimate = pygsti.tools.logl(estimate, dataset, circuits)
+    tolerance = max(1.0, 1e-6 * abs(logl_estimate))
+    return logl_refit >= logl_estimate - tolerance
+
+
+def _gauge_optimize_to_estimate(
+    models:   Sequence[ExplicitOpModel],
+    estimate: ExplicitOpModel,
+    mode:     str
+) -> Tuple[List[ExplicitOpModel], float]:
+    """Gauge-optimize bootstrap models to the estimate they resample.
+
+    Follows pyGSTi's ``drivers.gauge_optimize_models``: for each SPAM
+    weight ``w`` in ``logspace(-4, 0, 13)``, every model is
+    gauge-optimized to ``estimate`` (Frobenius metrics, ``item_weights=
+    {'spam': w}``), and the weight that minimizes
+    ``mean(std of SPAM params) * mean(std of gate params)`` across the
+    models is kept. Unlike pyGSTi, the SPAM and gate parameters are found
+    from the model's own labels (pyGSTi assumes the first 8 parameters
+    are SPAM, which only holds for 1Q), and copies of the models are
+    first converted to 'full TP' ('full' for the unconstrained 'full'
+    mode), because gauge transformations of Lindbladian (CPTP) models can
+    fail. The conversion keeps the dense operators, and hence every
+    metric, unchanged.
+
+    Args:
+        models (Sequence[ExplicitOpModel]): bootstrap models (at least 2).
+        estimate (ExplicitOpModel): gauge-optimized GST estimate.
+        mode (str): GST mode of ``models`` and ``estimate``.
+
+    Returns:
+        Tuple[List[ExplicitOpModel], float]: the gauge-optimized models,
+            and the SPAM weight used.
+    """
+    parameterization = 'full' if mode == 'full' else 'full TP'
+    reference = estimate.copy()
+    reference.set_all_parameterizations(parameterization)
+    converted = []
+    for model in models:
+        model = model.copy()
+        model.set_all_parameterizations(parameterization)
+        converted.append(model)
+
+    spam = np.zeros(reference.num_params, dtype=bool)
+    for member in (*reference.preps.values(), *reference.povms.values()):
+        spam[member.gpindices_as_array()] = True
+
+    best = None
+    for spam_weight in np.logspace(-4, 0, 13):
+        gauged = [
+            gaugeopt_to_target(
+                model,
+                reference,
+                item_weights={'spam': spam_weight},
+                gates_metric='frobenius',
+                spam_metric='frobenius'
+            )
+            for model in converted
+        ]
+        std = np.std([m.to_vector() for m in gauged], axis=0, ddof=1)
+        score = np.mean(std[spam]) * np.mean(std[~spam])
+        if best is None or score < best[0]:
+            best = (score, float(spam_weight), gauged)
+    return best[2], best[1]
+
+
+def _resample_dataset(
+    dataset: DataSet,
+    rng:     np.random.Generator,
+    model:   ExplicitOpModel | None = None
+) -> DataSet:
+    """Bootstrap resample of a GST dataset.
+
+    The counts of each circuit are redrawn from a multinomial with the
+    same number of shots. The outcome probabilities are the observed
+    frequencies (non-parametric bootstrap) or, if ``model`` is given, the
+    probabilities predicted by ``model`` (parametric bootstrap).
+
+    Example:
+        >>> from pygsti.circuits import Circuit
+        >>> ds = DataSet(outcome_labels=['0', '1'])
+        >>> c0 = Circuit([], line_labels=(0,))
+        >>> c1 = Circuit([('Gxpi2', 0)], line_labels=(0,))
+        >>> ds.add_count_dict(c0, {'0': 100, '1': 0})
+        >>> ds.add_count_dict(c1, {'0': 52, '1': 48})
+        >>> ds.done_adding_data()
+        >>> boot = _resample_dataset(ds, np.random.default_rng(0))
+        >>> {str(k[0]): int(v) for k, v in boot[c0].counts.items()}
+        {'0': 100, '1': 0}
+        >>> int(boot[c1].total)
+        100
+
+    Args:
+        dataset (DataSet): measured dataset.
+        rng (np.random.Generator): random number generator.
+        model (ExplicitOpModel | None, optional): model for a parametric
+            bootstrap. Defaults to None (non-parametric).
+
+    Returns:
+        DataSet: resampled dataset with the same circuits and shots.
+    """
+    circuits = list(dataset.keys())
+    probs = model.sim.bulk_probs(circuits) if model is not None else None
+    resampled = DataSet(outcome_labels=dataset.outcome_labels)
+    for circuit in circuits:
+        row = dataset[circuit]
+        p = probs[circuit] if probs is not None else row.fractions
+        labels = list(p.keys())
+        pvec = np.clip(np.array([p[lbl] for lbl in labels], float), 0, None)
+        counts = rng.multinomial(int(round(row.total)), pvec / pvec.sum())
+        resampled.add_count_dict(
+            circuit, dict(zip(labels, counts.tolist(), strict=True))
+        )
+    resampled.done_adding_data()
+    return resampled
