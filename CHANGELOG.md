@@ -19,8 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `diamond_norm[mode][gate]`) and the state-prep fidelity are `ufloat`s,
   and each PTM in `ptm` is an array of `ufloat`s, for every mode except
   'Target'. The `std_dev` of each is one standard deviation (1 sigma).
-  Without error bars, they stay plain floats and arrays. The plots show
-  the error bars as ± values. Hessian error bars are cheap and also
+  Without error bars, they stay plain floats and arrays. The summary
+  table and the PTM plots' hover text show the error bars as ± values.
+  Hessian error bars are cheap and also
   appear in the saved HTML report, as 95% confidence intervals. The
   bootstrap methods refit GST to each resampled dataset, so they take
   about `n_bootstrap` times as long as a normal analysis. Refits whose
@@ -29,6 +30,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   discarded with a warning. As in pyGSTi, the remaining refits are
   gauge-optimized to the estimate before computing their spread, and are
   kept in `bootstrap_models`. Error bars are off by default.
+- `GST.summary` (and `SimultaneousGST.summary`): a DataFrame of every
+  gate metric (average gate infidelity, diamond norm, the eigenvalue
+  metrics, entanglement infidelity, Jamiolkowski trace distance, and
+  unitarity),
+  with rows indexed by ('Mode', 'Gate'), plus an outer 'Qubits' level
+  for `SimultaneousGST`. `plot()` displays it before the PTM plots,
+  whose subplot titles now show only the gate name instead of its
+  process infidelity and diamond norm.
 - `CB` uses the mid-circuit measurement (MCM) outcomes when benchmarking a
   cycle that contains MCMs, if the backend reports per-shot results for
   every circuit (`circuit.per_shot_results`, e.g. with

@@ -15,10 +15,11 @@ from typing import Any, Callable, Dict, List, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
+import pandas as pd
 import plotly.graph_objects as go
 import pygsti
 import pygsti.report.reportables as metrics
-from IPython.display import clear_output
+from IPython.display import clear_output, display
 from mpl_toolkits.axes_grid1 import make_axes_locatable
 from numpy.typing import NDArray
 from plotly.subplots import make_subplots
@@ -100,6 +101,20 @@ _ERROR_BAR_METRICS = (
     *_GATE_METRICS, 'unitarity', 'ptm', 'state_prep_fidelity'
 )
 _ERROR_BAR_METHODS = ('hessian', 'bootstrap', 'parametric bootstrap')
+# Columns of the GST summary table.
+_SUMMARY_METRICS = (*_GATE_METRICS, 'unitarity')
+# Column labels of the displayed GST summary table.
+_METRIC_LABELS = {
+    'avg_gate_infidelity': 'Avg. Gate Infidelity',
+    'diamond_norm': 'Diamond Norm',
+    'eigenvalue_avg_gate_infidelity': 'Eigenvalue Avg. Gate Infidelity',
+    'eigenvalue_diamond_norm': 'Eigenvalue Diamond Norm',
+    'eigenvalue_entanglement_infidelity':
+        'Eigenvalue Entanglement Infidelity',
+    'entanglement_infidelity': 'Entanglement Infidelity',
+    'jtrace_diff': 'Jamiolkowski Trace Distance',
+    'unitarity': 'Unitarity',
+}
 # Confidence level (%) whose two-sided interval is +/- 1 sigma (68.27%).
 _ONE_SIGMA_CONFIDENCE_LEVEL = 100 * (2 * norm.cdf(1) - 1)
 # Confidence level (%) of the Hessian confidence intervals in the HTML
@@ -544,6 +559,43 @@ def GST(
             return self._metric_by_mode('state_prep_fidelity')
 
         @property
+        def summary(self) -> pd.DataFrame:
+            """Summary table of every gate metric, for each mode and gate.
+
+            Rows are indexed by ('Mode', 'Gate') and columns are the gate
+            metrics (e.g. 'diamond_norm') and 'unitarity', so that e.g.
+            ``summary.loc[('full TP', 'Gxpi2:0'), 'diamond_norm']`` is
+            ``diamond_norm['full TP']['Gxpi2:0']``. Values are ufloats for
+            modes with error bars. Quantum instruments only have the
+            instrument metrics ('diamond_norm' and
+            'entanglement_infidelity'); their other entries are NaN.
+
+            Returns:
+                pd.DataFrame: gate metrics for each mode and gate.
+            """
+            values = {
+                name: getattr(self, name) for name in _SUMMARY_METRICS
+            }
+            index, rows = [], []
+            for mode in self.models:
+                labels = dict.fromkeys(
+                    label
+                    for name in _SUMMARY_METRICS
+                    for label in values[name][mode]
+                )
+                for label in labels:
+                    index.append((mode, label))
+                    rows.append([
+                        values[name][mode].get(label, np.nan)
+                        for name in _SUMMARY_METRICS
+                    ])
+            return pd.DataFrame(
+                rows,
+                index=pd.MultiIndex.from_tuples(index, names=['Mode', 'Gate']),
+                columns=list(_SUMMARY_METRICS),
+            )
+
+        @property
         def target_model(self) -> ExplicitOpModel | None:
             """GST target model.
 
@@ -904,7 +956,16 @@ def GST(
             clear_output(wait=True)
 
         def plot(self) -> None:
-            """Plot the PTMs and their associated performance metrics."""
+            """Display the summary table, then plot the PTMs."""
+            # Show every metric column, also when printed to a terminal.
+            with pd.option_context('display.max_columns', None):
+                display(
+                    self.summary.map(_format_metric).rename(
+                        columns=_METRIC_LABELS
+                    )
+                )
+            print("\n")
+
             save_path = self._data_manager._save_path
             basis_state = {
                 4: ['I', 'X', 'Y', 'Z'],
@@ -934,17 +995,13 @@ def GST(
                 fig.suptitle(model, fontsize=15)
 
                 # Plotly plot
-                titles = [self._plot_title(model, gate) for gate in gates]
                 pfig = make_subplots(
                     rows=nrows,
                     cols=ncols,
                     # title=model,
                     vertical_spacing=0.15,
                     horizontal_spacing=0.05,
-                    subplot_titles=[
-                        f"{gate}<br>{title}"
-                        for gate, title in zip(gates, titles, strict=True)
-                    ]
+                    subplot_titles=gates
                 )
                 pfig.update_annotations(font_size=12, yshift=5)
                 pfig.update_layout(margin={'t': 100})
@@ -996,7 +1053,7 @@ def GST(
                                         va='center',
                                         color='w' if abs(value) > 0.5 else 'k'
                                     )
-                            ax.set_title(f'{gate}\n{titles[k]}')
+                            ax.set_title(gate)
 
                             # Plotly plot
                             hover = {}
@@ -1072,34 +1129,6 @@ def GST(
                     fig.savefig(save_path + f"{model.replace(' ', '')}.pdf")
                     fig.savefig(save_path + f"{model.replace(' ', '')}.svg")
                 plt.close(fig)
-
-        def _plot_title(self, mode: str, gate: str) -> str:
-            """Process infidelity and diamond norm of a gate for plotting.
-
-            Args:
-                mode (str): GST mode.
-                gate (str): gate label, or '<instrument>.<outcome>' for a
-                    quantum instrument member.
-
-            Returns:
-                str: e.g. 'Proc. Inf. = 0.012 ± 0.001, Diam. Norm = 0.071
-                    ± 0.002', without the ± terms if there are no error
-                    bars.
-            """
-            label = gate.split('.')[0]
-            parts = []
-            for name, short in (
-                ('entanglement_infidelity', 'Proc. Inf.'),
-                ('diamond_norm', 'Diam. Norm'),
-            ):
-                value = getattr(self, name)[mode][label]
-                if isinstance(value, UFloat):
-                    parts.append(
-                        f'{short} = {value.n:.3f} ± {value.s:.3f}'
-                    )
-                else:
-                    parts.append(f'{short} = {value:.3f}')
-            return ', '.join(parts)
 
         def final(self) -> None:
             """Final method."""
@@ -1401,6 +1430,23 @@ def SimultaneousGST(
         @property
         def state_prep_fidelity(self) -> Dict[Any, Any]:
             return self._gst_property_by_qubit_label('state_prep_fidelity')
+
+        @property
+        def summary(self) -> pd.DataFrame:
+            """Summary table of every gate metric, for each qubit label.
+
+            The ``summary`` of each qubit label's GST, stacked with an
+            extra outer 'Qubits' row level, e.g.
+            ``summary.loc[(0, 'full TP', 'Gxpi2:0'), 'diamond_norm']``.
+
+            Returns:
+                pd.DataFrame: gate metrics for each qubit label, mode, and
+                    gate.
+            """
+            return pd.concat(
+                self._gst_property_by_qubit_label('summary'),
+                names=['Qubits'],
+            )
 
         @property
         def target_model(self) -> Dict[Any, Any]:
@@ -2569,6 +2615,34 @@ def _metric_values(
     return values
 
 
+def _format_metric(value: float | UFloat) -> str:
+    """Format a GST metric for the displayed summary table.
+
+    Ufloats are shown with a one-significant-digit uncertainty and the
+    value rounded to match; NaNs (metrics a quantum instrument does not
+    have) are shown as '—'.
+
+    Example:
+        >>> _format_metric(ufloat(0.012345, 0.00076))
+        '0.0123±0.0008'
+        >>> _format_metric(0.012345)
+        '0.01235'
+        >>> _format_metric(np.nan)
+        '—'
+
+    Args:
+        value (float | UFloat): metric value.
+
+    Returns:
+        str: formatted value.
+    """
+    if isinstance(value, UFloat):
+        return format(value, '.1uP')
+    if np.isnan(value):
+        return '—'
+    return f'{value:.4g}'
+
+
 def _with_errors(values: Any, errors: Any) -> Any:
     """Attach error bars to metric values as ufloats.
 
@@ -2837,7 +2911,16 @@ def _refit_converged(
     found the maximum likelihood, i.e. its optimizer got stuck. pyGSTi's
     CPTPLND fit does this occasionally (e.g. returning an idle with
     infidelity 0.5), and a single such refit inflates the bootstrap
-    error bars by orders of magnitude.
+    error bars by orders of magnitude. In simulations, converged refits
+    fit their data better than the estimate by about +7 to +24, and
+    stuck ones worse by 9,000 or more.
+
+    The models are compared with the multinomial log-likelihood (see
+    ``_multinomial_logl``), not ``pygsti.tools.logl``: non-CP models
+    such as 'full TP' can predict slightly negative probabilities for
+    outcomes that were never observed, which ``pygsti.tools.logl``
+    penalizes heavily, so it rejected about half of the converged
+    'full TP' refits.
 
     Args:
         refit (ExplicitOpModel): model fit to ``dataset``.
@@ -2849,11 +2932,47 @@ def _refit_converged(
         bool: True unless the refit's log-likelihood on ``dataset`` is
             below the estimate's (beyond a small numerical tolerance).
     """
-    circuits = list(dataset.keys())
-    logl_refit = pygsti.tools.logl(refit, dataset, circuits)
-    logl_estimate = pygsti.tools.logl(estimate, dataset, circuits)
+    logl_refit = _multinomial_logl(refit, dataset)
+    logl_estimate = _multinomial_logl(estimate, dataset)
     tolerance = max(1.0, 1e-6 * abs(logl_estimate))
     return logl_refit >= logl_estimate - tolerance
+
+
+def _multinomial_logl(model: ExplicitOpModel, dataset: DataSet) -> float:
+    """Multinomial log-likelihood of a dataset under a model.
+
+    ``sum(n * log(p))`` over the observed outcomes (``n > 0``) of every
+    circuit, where ``p`` is the outcome probability predicted by
+    ``model``, clipped below at 1e-12. Outcomes that were never
+    observed do not contribute, so a model is not penalized for
+    predicting a (slightly negative) probability for them.
+
+    Example:
+        >>> from pygsti.circuits import Circuit
+        >>> ds = DataSet(outcome_labels=['0', '1'])
+        >>> c = Circuit([], line_labels=(0,))
+        >>> ds.add_count_dict(c, {'0': 90, '1': 10})
+        >>> ds.done_adding_data()
+        >>> from pygsti.modelpacks import smq1Q_XYI
+        >>> noisy = smq1Q_XYI.target_model().depolarize(spam_noise=0.2)
+        >>> round(_multinomial_logl(noisy, ds), 2)  # p('0') = 0.9
+        -32.51
+
+    Args:
+        model (ExplicitOpModel): model.
+        dataset (DataSet): dataset.
+
+    Returns:
+        float: log-likelihood.
+    """
+    circuits = list(dataset.keys())
+    probs = model.sim.bulk_probs(circuits)
+    logl = 0.0
+    for circuit in circuits:
+        for outcome, count in dataset[circuit].counts.items():
+            if count > 0:
+                logl += count * np.log(max(probs[circuit][outcome], 1e-12))
+    return float(logl)
 
 
 def _gauge_optimize_to_estimate(

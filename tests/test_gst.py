@@ -391,9 +391,66 @@ class TestGSTHessianErrorBars:
             ours = hessian_gst.diamond_norm[mode][str(gl)]
             assert ours.s == pytest.approx(eb_95 / norm.ppf(0.975), rel=1e-6)
 
-    def test_plot_titles_show_error_bars(self, hessian_gst):
-        assert '±' in hessian_gst._plot_title('full TP', 'Gxpi2:0')
-        assert '±' not in hessian_gst._plot_title('Target', 'Gxpi2:0')
+    def test_plot_displays_summary_with_error_bars(
+        self, hessian_gst, monkeypatch
+    ):
+        displayed = []
+        monkeypatch.setattr(
+            'qcal.characterization.tomography.gst.display',
+            displayed.append,
+        )
+        hessian_gst.plot()
+
+        (table,) = displayed
+        assert 'Diamond Norm' in table.columns
+        for (mode, _), row in table.iterrows():
+            has_errors = ['±' in value for value in row]
+            assert all(has_errors) if mode in FIT_MODES else not any(
+                has_errors
+            )
+
+
+class TestGSTSummary:
+
+    def test_rows_are_modes_and_gates(self, no_error_bar_gst):
+        summary = no_error_bar_gst.summary
+        assert summary.index.names == ['Mode', 'Gate']
+        assert list(summary.columns) == [
+            'avg_gate_infidelity', 'diamond_norm',
+            'eigenvalue_avg_gate_infidelity', 'eigenvalue_diamond_norm',
+            'eigenvalue_entanglement_infidelity', 'entanglement_infidelity',
+            'jtrace_diff', 'unitarity',
+        ]
+        assert list(summary.index) == [
+            (mode, gate)
+            for mode in ('Target', *FIT_MODES)
+            for gate in ('[]', 'Gxpi2:0', 'Gypi2:0')
+        ]
+
+    def test_values_match_the_metric_properties(self, hessian_gst):
+        summary = hessian_gst.summary
+        for name in summary.columns:
+            for (mode, gate), value in summary[name].items():
+                expected = getattr(hessian_gst, name)[mode][gate]
+                assert type(value) is type(expected)
+                assert unumpy.nominal_values(value) == pytest.approx(
+                    unumpy.nominal_values(expected)
+                )
+                assert unumpy.std_devs(value) == pytest.approx(
+                    unumpy.std_devs(expected)
+                )
+
+    def test_simultaneous_summary_stacks_qubit_labels(
+        self, config, no_error_bar_gst
+    ):
+        gst = SingleQubitGST(qpu=Emulator, config=config, qubits=[0, 1, 2])
+        gst._gst = dict.fromkeys((0, 1, 2), no_error_bar_gst)
+        summary = gst.summary
+        assert summary.index.names == ['Qubits', 'Mode', 'Gate']
+        assert len(summary) == 3 * len(no_error_bar_gst.summary)
+        assert summary.loc[(2, 'full TP', 'Gxpi2:0'), 'diamond_norm'] == (
+            no_error_bar_gst.diamond_norm['full TP']['Gxpi2:0']
+        )
 
 
 class TestGSTBootstrapErrorBars:
@@ -470,6 +527,16 @@ class TestQuantumInstrumentGSTErrorBars:
             ours = getattr(qi_gst, name)['full TP'][str(instr)]
             assert ours.n == pytest.approx(expected.value, rel=1e-8)
             assert ours.s == pytest.approx(expected.errorbar, rel=1e-6)
+
+    def test_summary_has_only_instrument_metrics_for_instruments(
+        self, qi_gst
+    ):
+        row = qi_gst.summary.loc[('full TP', 'Iz:0')]
+        for name, value in row.items():
+            if name in ('diamond_norm', 'entanglement_infidelity'):
+                assert isinstance(value, UFloat)
+            else:
+                assert np.isnan(value)
 
     def test_instrument_member_ptms_have_error_bars(self, qi_gst):
         ptms = qi_gst.ptm['full TP']
@@ -592,3 +659,26 @@ class TestErrorBarHelpers:
         stuck = noisy.copy()
         stuck[()] = smq1Q_XYI.target_model()['Gxpi2', 0].copy()
         assert not _refit_converged(stuck, noisy, dataset)
+
+    def test_refit_converged_accepts_negative_probabilities(
+        self, no_error_bar_gst
+    ):
+        # 'full TP' fits can predict slightly negative probabilities for
+        # outcomes that were never observed. A converged refit must
+        # still be accepted. (With this seed, comparing the fits with
+        # pygsti.tools.logl wrongly rejected it.)
+        estimate = no_error_bar_gst.models['full TP']
+        resampled = _resample_dataset(
+            no_error_bar_gst.dataset, np.random.default_rng(1)
+        )
+        refit = pygsti.protocols.StandardGST(
+            modes=['full TP'], target_model=no_error_bar_gst.target_model,
+            verbosity=0,
+        ).run(
+            pygsti.protocols.ProtocolData(no_error_bar_gst.edesign, resampled),
+            disable_checkpointing=True,
+        ).estimates['full TP'].models['stdgaugeopt']
+
+        probs = refit.sim.bulk_probs(list(resampled.keys()))
+        assert min(min(p.values()) for p in probs.values()) < 0
+        assert _refit_converged(refit, estimate, resampled)
