@@ -43,9 +43,11 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import plotly.graph_objects as go
 import pygsti
 import pygsti.report.reportables as rptbl
 import pytest
+import scipy.linalg
 from pygsti.modelpacks import smq1Q_XYI, smq2Q_XYCPHASE
 from scipy.stats import norm
 from uncertainties import UFloat, unumpy
@@ -57,9 +59,16 @@ from qcal.characterization.tomography.gst import (
     QuantumInstrumentGST,
     SingleQubitGST,
     TwoQubitGST,
+    _error_budget,
+    _error_generator,
+    _errorgen_projector,
+    _errorgen_rates,
     _gauge_optimize_to_estimate,
+    _generator_infidelity,
     _refit_converged,
     _resample_dataset,
+    _support_names,
+    _total_error,
     _with_errors,
 )
 from qcal.config import Config
@@ -78,8 +87,8 @@ EXAMPLE_CONFIG_PATH = str(
 GATE_METRICS = (
     'avg_gate_infidelity', 'diamond_norm', 'eigenvalue_avg_gate_infidelity',
     'eigenvalue_diamond_norm', 'eigenvalue_entanglement_infidelity',
-    'entanglement_infidelity', 'jtrace_diff', 'process_infidelity',
-    'unitarity',
+    'entanglement_infidelity', 'generator_infidelity', 'jtrace_diff',
+    'process_infidelity', 'total_error', 'unitarity',
 )
 FIT_MODES = ('full TP', 'CPTPLND')
 N_BOOTSTRAP = 6
@@ -421,7 +430,7 @@ class TestGSTSummary:
             'avg_gate_infidelity', 'diamond_norm',
             'eigenvalue_avg_gate_infidelity', 'eigenvalue_diamond_norm',
             'eigenvalue_entanglement_infidelity', 'entanglement_infidelity',
-            'jtrace_diff', 'unitarity',
+            'generator_infidelity', 'jtrace_diff', 'total_error', 'unitarity',
         ]
         assert list(summary.index) == [
             (mode, gate)
@@ -508,19 +517,654 @@ class TestGSTSavedSummary:
         save_path = Path(gst.data_manager.save_path)
         assert save_path.is_relative_to(tmp_path)
 
-        # The csv has a value and an error column per metric.
-        csv = pd.read_csv(
-            save_path / 'summary.csv', header=[0, 1], index_col=[0, 1]
-        )
+        # The csv has a value and an uncertainty column per metric.
+        csv = pd.read_csv(save_path / 'summary.csv', index_col=[0, 1])
         for name in gst.summary.columns:
             fit = gst.summary.loc[('full TP', 'Gxpi2:0'), name]
-            assert csv.loc[('full TP', 'Gxpi2:0'), (name, 'Value')] == (
+            assert csv.loc[('full TP', 'Gxpi2:0'), name] == (
                 pytest.approx(fit.n)
             )
-            assert csv.loc[('full TP', 'Gxpi2:0'), (name, 'Error')] == (
+            assert csv.loc[('full TP', 'Gxpi2:0'), f'{name} Uncertainty'] == (
                 pytest.approx(fit.s)
             )
-            assert np.isnan(csv.loc[('Target', 'Gxpi2:0'), (name, 'Error')])
+            assert np.isnan(
+                csv.loc[('Target', 'Gxpi2:0'), f'{name} Uncertainty']
+            )
+
+        rates = pd.read_csv(
+            save_path / 'error_generator_rates.csv', index_col=[0, 1, 2, 3],
+        )
+        key = ('full TP', 'Gxpi2:0', 'S', 'X')
+        fit = gst.error_generator_rates.loc[key, 'Rate']
+        assert rates.loc[key, 'Rate'] == pytest.approx(fit.n)
+        assert rates.loc[key, 'Rate Uncertainty'] == pytest.approx(fit.s)
+
+        budget = pd.read_csv(
+            save_path / 'error_budget.csv', index_col=[0, 1, 2, 3],
+        )
+        key = ('full TP', 'Gxpi2:0', 'S', 'Q0')
+        for name in ('generator_infidelity', 'total_error'):
+            fit = gst.error_budget.loc[key, name]
+            assert budget.loc[key, name] == pytest.approx(fit.n)
+            assert budget.loc[key, f'{name} Uncertainty'] == (
+                pytest.approx(fit.s)
+            )
+        for ext in ('png', 'pdf', 'svg'):
+            assert (save_path / f'error_budget.{ext}').exists()
+
+
+def _cz_with_errors(rates):
+    """A CZ PTM ``exp(L) T`` whose error generator ``L`` has ``rates``.
+
+    Args:
+        rates (dict): rate of each ``(type, paulis)`` label of
+            ``_errorgen_projector(16)``; the others are zero.
+
+    Returns:
+        tuple: (noisy PTM, target PTM), in the 'pp' basis.
+    """
+    target = smq2Q_XYCPHASE.target_model()
+    T = target.operations['Gcphase', 0, 1].to_dense()
+    L_std = np.zeros((16, 16), complex)
+    for typ in 'HSCA':
+        gens = pygsti.tools.optools.elementary_errorgens(16, typ, 'PP')
+        for label, gen in gens.items():
+            key = (typ, ','.join(label.basis_element_labels))
+            L_std += rates.get(key, 0.0) * gen
+    L = pygsti.tools.change_basis(L_std, 'std', 'pp').real
+    return scipy.linalg.expm(L) @ T, T
+
+
+class TestErrorGeneratorRateHelpers:
+
+    def test_projector_labels(self):
+        labels, projector = _errorgen_projector(4)
+        assert labels == [
+            ('H', 'X'), ('H', 'Y'), ('H', 'Z'),
+            ('S', 'X'), ('S', 'Y'), ('S', 'Z'),
+            ('C', 'X,Y'), ('C', 'X,Z'), ('C', 'Y,Z'),
+            ('A', 'X,Y'), ('A', 'X,Z'), ('A', 'Y,Z'),
+        ]
+        assert projector.shape == (12, 16)
+        assert not projector.flags.writeable
+
+    def test_matches_pygsti_project_errorgen(self):
+        rng = np.random.default_rng(7)
+        G = pygsti.tools.optools.operation_from_error_generator(
+            0.01 * rng.standard_normal((16, 16)) * np.r_[0, np.ones(15)],
+            smq2Q_XYCPHASE.target_model().operations[
+                'Gcphase', 0, 1
+            ].to_dense(),
+            'pp', 'logGTi',
+        )
+        T = smq2Q_XYCPHASE.target_model().operations[
+            'Gcphase', 0, 1
+        ].to_dense()
+        L = _error_generator(G, T)
+        labels, _ = _errorgen_projector(16)
+        ours = dict(zip(labels, _errorgen_rates(L), strict=True))
+        for typ in 'HSCA':
+            expected = pygsti.tools.optools.project_errorgen(
+                L, typ, 'PP', 'pp'
+            )
+            for label, value in expected.items():
+                key = (typ, ','.join(label.basis_element_labels))
+                assert ours[key] == pytest.approx(float(value), abs=1e-12)
+
+    def test_recovers_known_rates_of_a_cz(self):
+        known = {
+            ('H', 'ZZ'): 0.004, ('H', 'IZ'): -0.002, ('H', 'XI'): 0.001,
+            ('S', 'ZI'): 0.0015, ('S', 'IZ'): 0.001, ('S', 'XX'): 0.0005,
+            ('C', 'XI,ZI'): 0.0002, ('A', 'IX,IY'): 0.0003,
+        }
+        G, T = _cz_with_errors(known)
+        labels, _ = _errorgen_projector(16)
+        rates = dict(zip(labels, _errorgen_rates(_error_generator(G, T)),
+                         strict=True))
+        for label, rate in rates.items():
+            assert rate == pytest.approx(known.get(label, 0.0), abs=1e-10)
+
+    def test_generator_infidelity_is_entanglement_infidelity(self):
+        # To first order, sum(S) + sum(H^2) is the entanglement
+        # infidelity.
+        known = {
+            ('H', 'ZZ'): 0.01, ('H', 'IZ'): 0.005,
+            ('S', 'ZI'): 0.002, ('S', 'XY'): 0.001,
+        }
+        G, T = _cz_with_errors(known)
+        labels, _ = _errorgen_projector(16)
+        rates = dict(zip(labels, _errorgen_rates(_error_generator(G, T)),
+                         strict=True))
+        generator_infidelity = sum(
+            r for (typ, _), r in rates.items() if typ == 'S'
+        ) + sum(r**2 for (typ, _), r in rates.items() if typ == 'H')
+        assert generator_infidelity == pytest.approx(
+            pygsti.tools.optools.entanglement_infidelity(G, T, 'pp'),
+            rel=1e-2,
+        )
+
+    def test_failed_matrix_log_gives_nan(self, monkeypatch):
+        # pyGSTi raises if even its approximate real log fails.
+        def raise_value_error(*args, **kwargs):
+            raise ValueError('Could not construct a real generator!')
+
+        monkeypatch.setattr(
+            'qcal.characterization.tomography.gst.op_error_generator',
+            raise_value_error,
+        )
+        L = _error_generator(np.eye(4), np.eye(4))
+        assert L.shape == (4, 4) and np.all(np.isnan(L))
+        assert np.all(np.isnan(_errorgen_rates(L)))
+
+
+class TestGSTErrorGeneratorRates:
+
+    def test_rows_are_modes_gates_types_and_paulis(self, no_error_bar_gst):
+        rates = no_error_bar_gst.error_generator_rates
+        assert rates.index.names == ['Mode', 'Gate', 'Type', 'Pauli']
+        assert list(rates.columns) == ['Rate']
+        labels, _ = _errorgen_projector(4)
+        assert list(rates.index) == [
+            (mode, gate, typ, pauli)
+            for mode in ('Target', *FIT_MODES)
+            for gate in ('[]', 'Gxpi2:0', 'Gypi2:0')
+            for typ, pauli in labels
+        ]
+
+    def test_target_mode_has_no_errors(self, no_error_bar_gst):
+        target = no_error_bar_gst.error_generator_rates.loc['Target', 'Rate']
+        np.testing.assert_allclose(target.astype(float), 0.0, atol=1e-10)
+
+    @pytest.mark.parametrize('mode', FIT_MODES)
+    def test_error_generator_reproduces_the_estimate(
+        self, no_error_bar_gst, mode
+    ):
+        model = no_error_bar_gst.models[mode]
+        target = no_error_bar_gst.target_model
+        for gl in model.operations:
+            L = no_error_bar_gst.error_generator[mode][str(gl)]
+            np.testing.assert_allclose(
+                scipy.linalg.expm(L) @ target.operations[gl].to_dense(),
+                model.operations[gl].to_dense(), atol=1e-8,
+            )
+
+    def test_depolarizing_noise_is_stochastic(self, no_error_bar_gst):
+        # The simulated noise is depolarizing, so the S rates carry the
+        # error: their sum is close to the entanglement infidelity.
+        rates = no_error_bar_gst.error_generator_rates['Rate']
+        for gate in ('Gxpi2:0', 'Gypi2:0'):
+            gate_rates = rates.loc[('CPTPLND', gate)]
+            s = gate_rates.loc['S']
+            h = gate_rates.loc['H']
+            assert np.all(s > 0)
+            ei = no_error_bar_gst.entanglement_infidelity['CPTPLND'][gate]
+            assert s.sum() + (h**2).sum() == pytest.approx(ei, rel=0.05)
+
+    def test_hessian_rates_are_ufloats_for_fitted_modes(self, hessian_gst):
+        rates = hessian_gst.error_generator_rates['Rate']
+        for (mode, *_), value in rates.items():
+            if mode in FIT_MODES:
+                assert isinstance(value, UFloat)
+                assert np.isfinite(value.s) and value.s >= 0
+            else:
+                assert not isinstance(value, UFloat)
+
+    def test_bootstrap_rates_are_ufloats_for_fitted_modes(
+        self, bootstrap_gst
+    ):
+        rates = bootstrap_gst.error_generator_rates['Rate']
+        for (mode, *_), value in rates.items():
+            assert isinstance(value, UFloat) == (mode in FIT_MODES)
+
+    def test_error_bars_do_not_change_the_rates(
+        self, hessian_gst, no_error_bar_gst
+    ):
+        np.testing.assert_allclose(
+            unumpy.nominal_values(
+                hessian_gst.error_generator_rates['Rate'].to_numpy()
+            ),
+            no_error_bar_gst.error_generator_rates['Rate'].to_numpy(
+                dtype=float
+            ),
+            rtol=1e-6, atol=1e-10,
+        )
+
+    def test_simultaneous_rates_stack_qubit_labels(
+        self, config, no_error_bar_gst
+    ):
+        gst = SingleQubitGST(qpu=Emulator, config=config, qubits=[0, 1, 2])
+        gst._gst = dict.fromkeys((0, 1, 2), no_error_bar_gst)
+        rates = gst.error_generator_rates
+        assert rates.index.names == ['Qubits', 'Mode', 'Gate', 'Type', 'Pauli']
+        assert len(rates) == 3 * len(no_error_bar_gst.error_generator_rates)
+        assert set(gst.error_generator) == {0, 1, 2}
+
+
+class TestErrorBudgetHelpers:
+
+    # H: sum h^2 = 0.004^2 + 0.002^2 + 0.001^2 + 0.002^2 = 0.005^2.
+    # C+A: C(XI,XX) (commuting) adds 0.0004 to IX and A(IX,IY)
+    # (anticommuting) adds 0.0003 to IZ, both on Q_b: 0.0005^2.
+    # C(XI,ZI) (anticommuting) adds nothing.
+    KNOWN = {
+        ('H', 'ZZ'): 0.004, ('H', 'IZ'): -0.002, ('H', 'XI'): 0.001,
+        ('H', 'ZI'): 0.002,
+        ('S', 'ZI'): 0.0015, ('S', 'IZ'): 0.001, ('S', 'XX'): 0.0005,
+        ('S', 'IY'): 0.0002,
+        ('C', 'XI,ZI'): 0.0002, ('C', 'XI,XX'): 0.0004,
+        ('A', 'IX,IY'): 0.0003,
+    }
+    EPS = 0.0032
+    THETA2 = 0.005**2 + 0.0005**2
+
+    def _budget(self):
+        labels, _ = _errorgen_projector(16)
+        rates = np.array([self.KNOWN.get(label, 0.0) for label in labels])
+        return pd.DataFrame(
+            _error_budget(rates),
+            index=pd.MultiIndex.from_tuples([
+                (typ, support) for typ in ('H', 'S', 'C+A')
+                for support in ('Qa', 'Qb', 'QaQb')
+            ]),
+            columns=['generator_infidelity', 'total_error'],
+        )
+
+    def test_breakdown_by_type_and_support(self):
+        budget = self._budget()
+        theta = np.sqrt(self.THETA2)
+        expected = {
+            # (generator_infidelity, total_error)
+            ('H', 'Qa'): (0.001**2 + 0.002**2,
+                          (0.001**2 + 0.002**2) / theta),
+            ('H', 'Qb'): (0.002**2, 0.002**2 / theta),
+            ('H', 'QaQb'): (0.004**2, 0.004**2 / theta),
+            ('S', 'Qa'): (0.0015, 0.0015),
+            ('S', 'Qb'): (0.0012, 0.0012),
+            ('S', 'QaQb'): (0.0005, 0.0005),
+            ('C+A', 'Qa'): (0.0, 0.0),
+            ('C+A', 'Qb'): (0.0005**2, 0.0005**2 / theta),
+            ('C+A', 'QaQb'): (0.0, 0.0),
+        }
+        for row, values in expected.items():
+            np.testing.assert_allclose(budget.loc[row], values, atol=1e-15)
+
+    def test_columns_sum_to_generator_infidelity_and_total_error(self):
+        budget = self._budget()
+        theta = np.sqrt(self.THETA2)
+        assert budget['generator_infidelity'].sum() == pytest.approx(
+            self.EPS + self.THETA2
+        )
+        assert budget['total_error'].sum() == pytest.approx(self.EPS + theta)
+        assert budget.drop(index='S')['total_error'].sum() == (
+            pytest.approx(theta)
+        )
+
+    def test_metrics_of_a_cz_with_known_rates(self):
+        G, T = _cz_with_errors(self.KNOWN)
+        assert _generator_infidelity(T, G) == pytest.approx(
+            self.EPS + self.THETA2
+        )
+        assert _total_error(T, G) == pytest.approx(
+            self.EPS + np.sqrt(self.THETA2)
+        )
+
+    def test_matches_the_choi_state_definition(self):
+        # J-probability and J-amplitude of arXiv:2103.01928 (Eqs. 39-41),
+        # computed from the Choi state of L built from the paper's
+        # definitions of H, S, C, and A (Eqs. 10, 14-16) as maps on
+        # matrices, independently of any superoperator convention.
+        labels, _ = _errorgen_projector(16)
+        paulis = [np.eye(2), np.array([[0, 1], [1, 0]]),
+                  np.array([[0, -1j], [1j, 0]]), np.diag([1, -1])]
+        pauli = {
+            a + b: np.kron(paulis[i], paulis[j])
+            for i, a in enumerate('IXYZ') for j, b in enumerate('IXYZ')
+        }
+
+        def generator(rates):
+            def L(rho):
+                out = np.zeros_like(rho)
+                for (typ, pq), r in zip(labels, rates, strict=True):
+                    if r == 0:
+                        continue
+                    P = pauli[pq.split(',')[0]]
+                    if typ == 'H':
+                        out += -1j * r * (P @ rho - rho @ P)
+                    elif typ == 'S':
+                        out += r * (P @ rho @ P - rho)
+                    else:
+                        Q = pauli[pq.split(',')[1]]
+                        if typ == 'C':
+                            ac = P @ Q + Q @ P
+                            out += r * (P @ rho @ Q + Q @ rho @ P
+                                        - (ac @ rho + rho @ ac) / 2)
+                        else:
+                            cm = P @ Q - Q @ P
+                            out += 1j * r * (P @ rho @ Q - Q @ rho @ P
+                                             + (cm @ rho + rho @ cm) / 2)
+                return out
+            return L
+
+        rng = np.random.default_rng(5)
+        units = np.eye(4)
+        psi = sum(np.kron(units[i], units[i]) for i in range(4)) / 2
+        for _ in range(3):
+            rates = np.where(
+                rng.random(len(labels)) < 0.15,
+                0.01 * rng.standard_normal(len(labels)), 0.0,
+            )
+            L = generator(rates)
+            rho_J = sum(
+                np.kron(L(np.outer(units[i], units[j]).astype(complex)),
+                        np.outer(units[i], units[j]))
+                for i in range(4) for j in range(4)
+            ) / 4
+            v = rho_J @ psi
+            eps = -(psi @ v).real
+            theta = np.linalg.norm(v - psi * (psi @ v))
+            budget = _error_budget(rates)
+            assert budget[:, 0].sum() == pytest.approx(eps + theta**2)
+            assert budget[:, 1].sum() == pytest.approx(eps + theta)
+
+    def test_amplitude_damping_is_stochastic_plus_active(self):
+        # T1 decay (gamma = 0.01) is S_X + S_Y + A_XY (arXiv:2103.01928,
+        # Eq. 24), all of rate gamma / 4: eps = gamma / 2 and theta =
+        # gamma / 4, all on the active ('C+A') part.
+        gamma = 0.01
+        kraus = [np.diag([1, np.sqrt(1 - gamma)]),
+                 np.array([[0, np.sqrt(gamma)], [0, 0]])]
+        paulis = [np.eye(2), np.array([[0, 1], [1, 0]]),
+                  np.array([[0, -1j], [1j, 0]]), np.diag([1, -1])]
+        G = np.array([[
+            sum(np.trace(Pi @ K @ Pj @ K.conj().T) for K in kraus).real / 2
+            for Pj in paulis] for Pi in paulis
+        ])
+        budget = _error_budget(_errorgen_rates(_error_generator(G, np.eye(4))))
+        h, s, ca = budget[:, 1]  # total error rows: H, S, C+A on Q0
+        assert h == pytest.approx(0.0, abs=1e-12)
+        assert s == pytest.approx(gamma / 2, rel=1e-2)
+        assert ca == pytest.approx(gamma / 4, rel=1e-2)
+        assert _generator_infidelity(np.eye(4), G) == pytest.approx(
+            pygsti.tools.optools.entanglement_infidelity(G, np.eye(4), 'pp'),
+            rel=1e-2,
+        )
+
+    def test_no_coherent_error_gives_zero_coherent_shares(self):
+        budget = _error_budget(np.zeros(12))
+        assert np.all(budget == 0)
+
+    def test_other_bases_raise(self):
+        with pytest.raises(ValueError, match="'pp'"):
+            _total_error(np.eye(4), np.eye(4), 'gm')
+
+    def test_support_names_use_the_qubit_labels(self):
+        model = smq2Q_XYCPHASE.target_model(qubit_labels=(3, 4))
+        assert _support_names(model) == ['Q3', 'Q4', 'Q3Q4']
+        assert _support_names(smq1Q_XYI.target_model(qubit_labels=[5])) == [
+            'Q5'
+        ]
+
+
+def _rates(G, T):
+    """Nonzero error generator rates of G relative to T, by label."""
+    labels, _ = _errorgen_projector(G.shape[0])
+    rates = _errorgen_rates(_error_generator(G, T))
+    return {
+        label: rate
+        for label, rate in zip(labels, rates, strict=True)
+        if abs(rate) > 1e-9
+    }
+
+
+class TestPyGSTiTutorialBenchmarks:
+    """Examples from pyGSTi's tutorials (docs/markdown/ in the pyGSTi repo),
+    checked against pyGSTi or against closed forms.
+    """
+
+    def test_metrics_tutorial_overrotation(self):
+        # utilities/Metrics.md: Gxpi2 over-rotated by 0.1 rad about X, a
+        # pure H_X error of rate 0.1 / 2. Generator infidelity (h^2) and
+        # total error (h) agree with the entanglement infidelity
+        # (sin^2 h) and half diamond norm (sin h) to O(h^4).
+        model = smq1Q_XYI.target_model()
+        T = model['Gxpi2', 0].to_dense()
+        G = model.rotate((0.1, 0, 0))['Gxpi2', 0].to_dense()
+        h = 0.05
+        assert _rates(G, T) == {('H', 'X'): pytest.approx(h, abs=1e-12)}
+        assert _generator_infidelity(T, G) == pytest.approx(h**2)
+        assert _total_error(T, G) == pytest.approx(h)
+        assert rptbl.entanglement_infidelity(T, G, 'pp') == pytest.approx(
+            np.sin(h)**2
+        )
+        assert rptbl.half_diamond_norm(T, G, 'pp') == pytest.approx(
+            np.sin(h), rel=1e-6
+        )
+        assert _generator_infidelity(T, G) == pytest.approx(
+            np.sin(h)**2, abs=h**4
+        )
+        assert _total_error(T, G) == pytest.approx(np.sin(h), abs=h**3)
+
+    def test_model_noise_tutorial_crosstalk_free_model(self):
+        # objects/ModelNoise.md: noise built by pyGSTi's own model
+        # constructor. S rates are generator rates, not probabilities:
+        # a Pauli channel's eigenvalue on P is exp(-2 * sum of s_Q over
+        # the Q that anticommute with P).
+        pspec = pygsti.processors.QubitProcessorSpec(
+            2, ['Gxpi2', 'Gypi2', 'Gcnot'], geometry='line'
+        )
+        noisy = pygsti.models.create_crosstalk_free_model(
+            pspec,
+            depolarization_strengths={'Gxpi2': 0.1},
+            stochastic_error_probs={'Gypi2': [0.04, 0.05, 0.02]},
+            lindblad_error_coeffs={'Gcnot': {('H', 'ZZ'): 0.15}},
+        )
+        ideal = pygsti.models.create_crosstalk_free_model(pspec)
+
+        def rates(gate):
+            return _rates(
+                noisy.operation_blks['gates'][gate].to_dense(),
+                ideal.operation_blks['gates'][gate].to_dense(),
+            )
+
+        assert rates('Gcnot') == {('H', 'ZZ'): pytest.approx(0.15)}
+
+        # Depolarizing: every Pauli eigenvalue is 1 - 4/3 * 0.1.
+        s = -np.log(1 - 4 / 3 * 0.1) / 4
+        assert rates('Gxpi2') == {
+            ('S', P): pytest.approx(s) for P in 'XYZ'
+        }
+
+        # Pauli channel with (pX, pY, pZ) = (0.04, 0.05, 0.02).
+        pX, pY, pZ = 0.04, 0.05, 0.02
+        lX, lY, lZ = 1 - 2 * (pY + pZ), 1 - 2 * (pX + pZ), 1 - 2 * (pX + pY)
+        s = rates('Gypi2')
+        assert set(s) == {('S', 'X'), ('S', 'Y'), ('S', 'Z')}
+        assert np.exp(-2 * (s['S', 'Y'] + s['S', 'Z'])) == pytest.approx(lX)
+        assert np.exp(-2 * (s['S', 'X'] + s['S', 'Z'])) == pytest.approx(lY)
+        assert np.exp(-2 * (s['S', 'X'] + s['S', 'Y'])) == pytest.approx(lZ)
+
+    def test_model_noise_tutorial_cptp_block_gives_c_and_a(self):
+        # objects/ModelNoise.md: the CPTP example's Hermitian S block on
+        # (XX, XY, YX) plus H_ZZ. (The tutorial passes it to
+        # create_cloud_crosstalk_model, which silently drops the S block,
+        # so it is built here directly.) The real parts of the
+        # off-diagonal entries are C rates, the imaginary parts A rates;
+        # pyGSTi's LindbladErrorgen.coefficients() does that conversion.
+        from pygsti.baseobjs import Basis, QubitSpace
+        from pygsti.modelmembers.operations import LindbladErrorgen
+        from pygsti.modelmembers.operations.lindbladcoefficients import (
+            LindbladCoefficientBlock,
+        )
+
+        basis = Basis.cast('PP', 16)
+        block = np.array([
+            [0.05, 0.01 + 0.01j, 0.01],
+            [0.01 - 0.01j, 0.05, 0.01 - 0.005j],
+            [0.01, 0.01 + 0.005j, 0.05],
+        ])
+        errgen = LindbladErrorgen(
+            [
+                LindbladCoefficientBlock(
+                    'ham', basis, ['ZZ'], param_mode='elements',
+                    initial_block_data=np.array([0.02]),
+                ),
+                LindbladCoefficientBlock(
+                    'other', basis, ['XX', 'XY', 'YX'],
+                    param_mode='cholesky', initial_block_data=block,
+                ),
+            ],
+            state_space=QubitSpace(2),
+        )
+        expected = {
+            (label.errorgen_type, ','.join(label.basis_element_labels)):
+                float(np.real(rate))
+            for label, rate in errgen.coefficients().items()
+            if abs(rate) > 1e-12
+        }
+        assert expected == {
+            ('H', 'ZZ'): pytest.approx(0.02),
+            ('S', 'XX'): pytest.approx(0.05),
+            ('S', 'XY'): pytest.approx(0.05),
+            ('S', 'YX'): pytest.approx(0.05),
+            ('C', 'XX,XY'): pytest.approx(0.01),
+            ('C', 'XX,YX'): pytest.approx(0.01),
+            ('C', 'XY,YX'): pytest.approx(0.01),
+            ('A', 'XX,XY'): pytest.approx(-0.01),
+            ('A', 'XY,YX'): pytest.approx(0.005),
+        }
+        G = scipy.linalg.expm(errgen.to_dense())
+        ours = _rates(G, np.eye(16))
+        assert ours.keys() == expected.keys()
+        for label, rate in expected.items():
+            assert ours[label] == pytest.approx(rate, abs=1e-12)
+
+
+class TestGSTErrorBudget:
+
+    def test_rows_are_modes_gates_types_and_supports(self, no_error_bar_gst):
+        budget = no_error_bar_gst.error_budget
+        assert budget.index.names == ['Mode', 'Gate', 'Type', 'Support']
+        assert list(budget.columns) == ['generator_infidelity', 'total_error']
+        assert list(budget.index) == [
+            (mode, gate, typ, 'Q0')
+            for mode in ('Target', *FIT_MODES)
+            for gate in ('[]', 'Gxpi2:0', 'Gypi2:0')
+            for typ in ('H', 'S', 'C+A')
+        ]
+
+    @pytest.mark.parametrize('mode', FIT_MODES)
+    def test_rows_sum_to_the_gate_metrics(self, no_error_bar_gst, mode):
+        budget = no_error_bar_gst.error_budget
+        for name in ('generator_infidelity', 'total_error'):
+            for gate, value in getattr(no_error_bar_gst, name)[mode].items():
+                assert budget.loc[(mode, gate), name].sum() == (
+                    pytest.approx(value)
+                )
+
+    def test_metrics_from_the_rates(self, no_error_bar_gst):
+        # eps is the sum of the S rates; theta^2 is at least the sum of
+        # the squared H rates (C and A can only add to it).
+        rates = no_error_bar_gst.error_generator_rates['Rate']
+        for gate in ('Gxpi2:0', 'Gypi2:0'):
+            s = rates.loc[('CPTPLND', gate, 'S')].sum()
+            h2 = (rates.loc[('CPTPLND', gate, 'H')]**2).sum()
+            total = no_error_bar_gst.total_error['CPTPLND'][gate]
+            theta = total - s
+            assert theta**2 >= h2 * (1 - 1e-9)
+            assert no_error_bar_gst.generator_infidelity['CPTPLND'][
+                gate
+            ] == pytest.approx(s + theta**2)
+
+    def test_generator_infidelity_near_entanglement_infidelity(
+        self, no_error_bar_gst
+    ):
+        for gate in ('Gxpi2:0', 'Gypi2:0'):
+            assert no_error_bar_gst.generator_infidelity['CPTPLND'][
+                gate
+            ] == pytest.approx(
+                no_error_bar_gst.entanglement_infidelity['CPTPLND'][gate],
+                rel=0.05,
+            )
+
+    def test_target_mode_has_no_errors(self, no_error_bar_gst):
+        target = no_error_bar_gst.error_budget.loc['Target']
+        np.testing.assert_allclose(target.to_numpy(float), 0.0, atol=1e-10)
+
+    def test_hessian_budget_is_ufloats_for_fitted_modes(self, hessian_gst):
+        budget = hessian_gst.error_budget
+        for (mode, *_), row in budget.iterrows():
+            for value in row:
+                assert isinstance(value, UFloat) == (mode in FIT_MODES)
+
+    def test_error_bars_do_not_change_the_budget(
+        self, hessian_gst, no_error_bar_gst
+    ):
+        np.testing.assert_allclose(
+            unumpy.nominal_values(hessian_gst.error_budget.to_numpy()),
+            no_error_bar_gst.error_budget.to_numpy(float),
+            rtol=1e-6, atol=1e-10,
+        )
+
+    def test_simultaneous_budget_stacks_qubit_labels(
+        self, config, no_error_bar_gst
+    ):
+        gst = SingleQubitGST(qpu=Emulator, config=config, qubits=[0, 1, 2])
+        gst._gst = dict.fromkeys((0, 1, 2), no_error_bar_gst)
+        budget = gst.error_budget
+        assert budget.index.names == [
+            'Qubits', 'Mode', 'Gate', 'Type', 'Support'
+        ]
+        assert len(budget) == 3 * len(no_error_bar_gst.error_budget)
+        assert set(gst.total_error) == {0, 1, 2}
+
+    def test_plot_stacks_to_the_total_error(self, hessian_gst, monkeypatch):
+        shown = []
+        monkeypatch.setattr(
+            go.Figure, 'show', lambda fig, *args, **kwargs: shown.append(fig)
+        )
+        hessian_gst.plot_error_budget()
+
+        (fig,) = shown
+        assert fig.layout.barmode == 'relative'
+        for k, mode in enumerate(FIT_MODES):
+            axis = 'x' if k == 0 else f'x{k + 1}'
+            traces = [t for t in fig.data if t.xaxis == axis]
+            bars = [t for t in traces if t.type == 'bar']
+            # One segment per budget type for the 1 support.
+            assert [t.name for t in bars] == [
+                'Stochastic Q0', 'Hamiltonian Q0', 'Correlation + Active Q0'
+            ]
+            gates = list(bars[0].customdata)
+            assert 'Target' not in gates
+            xaxis = fig.layout['xaxis' if k == 0 else f'xaxis{k + 1}']
+            assert list(xaxis.ticktext) == gates
+            heights = np.sum([np.asarray(t.y) for t in bars], axis=0)
+            totals = [hessian_gst.total_error[mode][g] for g in gates]
+            np.testing.assert_allclose(
+                heights, [100 * t.n for t in totals], rtol=1e-8
+            )
+            # Each metric is a line through 3 points per gate (left,
+            # center, right) then a gap, with the error bar on the center.
+            lines = {t.name: t for t in traces if t.type == 'scatter'}
+            assert lines['Total Error'].line.dash == 'solid'
+            assert lines['Generator Infidelity'].line.dash == 'dash'
+            total_line = lines['Total Error']
+            assert total_line.error_y.visible
+            np.testing.assert_allclose(
+                np.asarray(total_line.y, dtype=float)[1::4],
+                [100 * t.n for t in totals],
+            )
+            np.testing.assert_allclose(
+                total_line.error_y.array[1::4], [100 * t.s for t in totals]
+            )
+            # Hover texts show the uncertainties.
+            assert all(
+                f'{100 * t.s:.4f}' in text
+                for t, text in zip(
+                    totals, total_line.hovertext[1::4], strict=True
+                )
+            )
+            assert all(' ± ' in text for text in bars[0].hovertext)
 
 
 @pytest.fixture(scope='module')

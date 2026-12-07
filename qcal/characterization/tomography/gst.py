@@ -10,7 +10,8 @@ Relevant code repos:
 import logging
 from collections.abc import Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from functools import cached_property, partial
+from functools import cache, cached_property, partial
+from itertools import combinations
 from typing import Any, Callable, Dict, List, Tuple
 
 import matplotlib.pyplot as plt
@@ -20,6 +21,7 @@ import plotly.graph_objects as go
 import pygsti
 import pygsti.report.reportables as metrics
 from IPython.display import clear_output, display
+from matplotlib.colors import to_hex
 from mpl_toolkits.axes_grid1 import make_axes_locatable
 from numpy.typing import NDArray
 from plotly.subplots import make_subplots
@@ -29,6 +31,7 @@ from pygsti.algorithms.fiducialpairreduction import (
 from pygsti.algorithms.fiducialselection import find_fiducials
 from pygsti.algorithms.gaugeopt import gaugeopt_to_target
 from pygsti.algorithms.germselection import find_germs
+from pygsti.baseobjs import Basis
 from pygsti.circuits.circuit import Circuit
 from pygsti.data import DataSet
 from pygsti.io import write_dataset, write_empty_protocol_data
@@ -41,13 +44,16 @@ from pygsti.protocols import StandardGST, StandardGSTDesign
 from pygsti.protocols.gst import ModelEstimateResults
 from pygsti.protocols.protocol import ProtocolData
 from pygsti.report.modelfunction import ModelFunction
-from pygsti.tools import ppvec_to_stdmx
+from pygsti.tools import change_basis, ppvec_to_stdmx
 from pygsti.tools.internalgates import standard_gatename_unitaries
 from pygsti.tools.optools import (
+    elementary_errorgens,
+    elementary_errorgens_dual,
     fidelity,
     instrument_diamonddist,
     instrument_infidelity,
 )
+from pygsti.tools.optools import error_generator as op_error_generator
 from pygsti.tools.optools import unitarity as op_unitarity
 from scipy.stats import norm
 from uncertainties import UFloat, ufloat, unumpy
@@ -66,7 +72,13 @@ from qcal.post_processing.post_process import PostProcessor
 from qcal.qpu.qpu import QPU
 from qcal.results import Results
 from qcal.settings import Settings
-from qcal.utils import flatten, get_package_directory, save_init, save_to_pickle
+from qcal.utils import (
+    flatten,
+    get_package_directory,
+    save_init,
+    save_to_pickle,
+    split_ufloat_columns,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +96,12 @@ _GATE_METRICS = {
         metrics.eigenvalue_entanglement_infidelity
     ),
     'entanglement_infidelity': metrics.entanglement_infidelity,
+    # (Lambdas defer the lookup of helpers defined at the bottom.)
+    'generator_infidelity': lambda a, b, basis: _generator_infidelity(
+        a, b, basis
+    ),
     'jtrace_diff': metrics.jtrace_diff,
+    'total_error': lambda a, b, basis: _total_error(a, b, basis),
 }
 # pyGSTi's instrument metrics, each called as fn(instrument,
 # target_instrument, basis). Reported alongside the gates under the
@@ -98,8 +115,23 @@ _INSTRUMENT_METRICS = {
 }
 # Every quantity that GST error bars are computed for.
 _ERROR_BAR_METRICS = (
-    *_GATE_METRICS, 'unitarity', 'ptm', 'state_prep_fidelity'
+    *_GATE_METRICS, 'unitarity', 'ptm', 'state_prep_fidelity',
+    'error_generator_rates', 'error_budget'
 )
+# Types of elementary error generators, in the order of the rates in
+# GST.error_generator_rates: Hamiltonian, Stochastic, Pauli-Correlation,
+# and Active (anti-symmetric).
+_ERRORGEN_TYPES = ('H', 'S', 'C', 'A')
+# Types of elementary error generators in the error budget, in the order
+# of its rows: coherent (Hamiltonian) and stochastic.
+_BUDGET_TYPES = ('H', 'S', 'C+A')
+# Legend names of the error budget types in plot_error_budget.
+_BUDGET_TYPE_NAMES = {
+    'H': 'Hamiltonian', 'S': 'Stochastic', 'C+A': 'Correlation + Active'
+}
+# Columns of the error budget: the two ways of totaling the errors.
+_BUDGET_METRICS = ('generator_infidelity', 'total_error')
+_BUDGET_BAR_WIDTH = 0.6
 _ERROR_BAR_METHODS = ('hessian', 'bootstrap', 'parametric bootstrap')
 # Columns of the GST summary table.
 _SUMMARY_METRICS = (*_GATE_METRICS, 'unitarity')
@@ -112,7 +144,9 @@ _METRIC_LABELS = {
     'eigenvalue_entanglement_infidelity':
         'Eigenvalue Entanglement Infidelity',
     'entanglement_infidelity': 'Entanglement Infidelity',
+    'generator_infidelity': 'Generator Infidelity',
     'jtrace_diff': 'Jamiolkowski Trace Distance',
+    'total_error': 'Total Error',
     'unitarity': 'Unitarity',
 }
 # Confidence level (%) whose two-sided interval is +/- 1 sigma (68.27%).
@@ -140,14 +174,14 @@ def GST(
 ) -> Callable:
     """Gate Set Tomography.
 
-    Error bars on the estimated PTMs, gate metrics, and state-prep
-    fidelity are computed in ``analyze()`` when ``error_bar_method`` is
-    set. The metric properties (e.g. ``diamond_norm``) then hold
-    ``uncertainties.ufloat`` values, and ``ptm`` holds arrays of ufloats
-    (``uncertainties.unumpy``), whose ``std_dev`` is one standard
-    deviation (1 sigma), as ``uncertainties`` assumes. Modes without
-    error bars (the 'Target' mode, or all modes when
-    ``error_bar_method`` is None) hold plain floats and arrays.
+    Error bars on the estimated PTMs, gate metrics, error generator rates,
+    and state-prep fidelity are computed in ``analyze()`` when
+    ``error_bar_method`` is set. The metric properties (e.g.
+    ``diamond_norm``) then hold ``uncertainties.ufloat`` values, and ``ptm``
+    holds arrays of ufloats (``uncertainties.unumpy``), whose ``std_dev`` is one
+    standard deviation (1 sigma), as ``uncertainties`` assumes. Modes without
+    error bars (the 'Target' mode, or all modes when ``error_bar_method`` is
+    None) hold plain floats and arrays.
 
     - 'hessian': linear propagation of the Hessian-based confidence
       region of the likelihood around each estimate (cheap). 95%
@@ -405,6 +439,178 @@ def GST(
             """
             return self._error_bar_method
 
+        @cached_property
+        def error_budget(self) -> pd.DataFrame:
+            """Error budget of each gate, by error type and support.
+
+            The error budget of Madzik et al., Nature 601, 348 (2022)
+            (arXiv:2106.03082, Fig. 3 and Methods), with the error
+            metrics of Blume-Kohout et al., PRX Quantum 3, 020335 (2022)
+            (arXiv:2103.01928, Sec. V), built from all the rates in
+            ``error_generator_rates``. Per gate, the J-probability
+            ``eps = sum_P s_P`` and the J-amplitude ``theta`` (see
+            below) total to either:
+
+            - 'generator_infidelity': ``eps + theta^2``. To first order,
+              the entanglement infidelity: the average error in a random
+              circuit.
+            - 'total_error': ``eps + theta``. Approximates the maximal
+              rate at which errors can add up in any circuit (the diamond
+              norm is ``O(eps + theta)``; see ``diamond_norm`` for its
+              exact value).
+
+            ``theta = ||(1 - |Psi><Psi|) rho_J(L) |Psi>||``, where
+            ``rho_J(L)`` is the Choi state of the error generator ``L``.
+            It is the norm of an amplitude ``alpha_R`` on each Pauli
+            ``R``, to which each elementary generator contributes:
+            ``H_R`` adds ``-i h_R``, a 'C' generator of commuting Paulis
+            ``P, Q`` adds ``+-c_PQ`` to ``R ~ PQ``, and an 'A' generator
+            of anticommuting ``P, Q`` adds ``+-a_PQ`` to ``R ~ PQ`` (the
+            others add nothing). So ``theta^2 = sum_R (h_R^2 +
+            ca_R^2)``, with ``ca_R`` the summed 'C' and 'A'
+            contributions to ``R``. H never interferes with C or A, but C
+            and A can cancel each other, so they are reported together.
+            Without 'C' and 'A' rates, ``theta = sqrt(sum_P h_P^2)``, as
+            in Madzik et al. The 'A' rates carry, e.g., the non-unital
+            part of amplitude damping (T1).
+
+            Rows are indexed by ('Mode', 'Gate', 'Type', 'Support'):
+            'Type' is 'H' (Hamiltonian), 'S' (stochastic), or 'C+A'
+            (Pauli-correlation and active), and 'Support' names the
+            qubits that the Pauli ``P`` (for 'S') or ``R`` (for 'H' and
+            'C+A') acts on, e.g. 'Q3', 'Q4', or 'Q3Q4' for a gate set on
+            qubits (3, 4). The 'S' rows are ``sum s_P``. The 'H' and
+            'C+A' rows of 'generator_infidelity' are ``sum h_R^2`` and
+            ``sum ca_R^2``; those of 'total_error' split ``theta`` in
+            proportion to these (e.g. ``sum h_R^2 / theta``), since
+            amplitudes add in quadrature. So, for both columns, the rows
+            of a gate add up to its ``generator_infidelity`` or
+            ``total_error``, e.g. ``budget.loc[('CPTPLND',
+            'Gcphase:3:4')].sum()``. Values are ufloats for modes with
+            error bars.
+
+            Returns:
+                pd.DataFrame: 'generator_infidelity' and 'total_error'
+                    contributions for each mode, gate, type, and support.
+            """
+            index, budgets = [], []
+            for mode, gates in self._metric_by_mode('error_budget').items():
+                model = self.models[mode]
+                supports = _support_names(model)
+                rows = [
+                    (typ, support)
+                    for typ in _BUDGET_TYPES for support in supports
+                ]
+                for gate, budget in gates.items():
+                    index.extend((mode, gate, *row) for row in rows)
+                    budgets.extend(budget)
+            return pd.DataFrame(
+                budgets if budgets else None,
+                index=pd.MultiIndex.from_tuples(
+                    index, names=['Mode', 'Gate', 'Type', 'Support']
+                ),
+                columns=list(_BUDGET_METRICS),
+            )
+
+        @cached_property
+        def error_generator(self) -> Dict[str, Dict[str, NDArray]]:
+            """Error generator of each gate in the gate set.
+
+            The post-gate error generator ``L = log(G T^-1)`` of each
+            estimated gate ``G`` relative to its target ``T``, so that
+            ``G = exp(L) T`` (pyGSTi's 'logGTi' convention, which is also
+            how its Lindbladian 'CPTPLND' models compose the error with
+            the target). ``L`` is in the normalized Pauli-product ('pp')
+            basis, like the PTMs. For a gate far from its target, pyGSTi
+            falls back to an approximate real log (with a warning); if
+            that fails too, the gate gets a NaN matrix.
+
+            Returns:
+                Dict[str, Dict[str, NDArray]]: error generator for each
+                    gate in the gate set for each model.
+            """
+            return {
+                mode: {
+                    str(gl): _error_generator(
+                        model.operations[gl].to_dense(),
+                        self._target_model.operations[gl].to_dense()
+                    )
+                    for gl in model.operations
+                }
+                for mode, model in self.models.items()
+            }
+
+        @cached_property
+        def error_generator_rates(self) -> pd.DataFrame:
+            """Elementary error generator rates of each gate.
+
+            ``error_generator`` projected onto the elementary error
+            generators of Blume-Kohout et al., PRX Quantum 3, 020335
+            (2022), built from the unnormalized Pauli operators ``P, Q``:
+
+            - 'H' (Hamiltonian): ``H_P[rho] = -i[P, rho]``. A coherent
+              rotation ``exp(-i theta/2 P)`` has rate ``theta / 2``.
+            - 'S' (Pauli stochastic): ``S_P[rho] = P rho P - rho``. A
+              Pauli channel that applies ``P`` with a small probability
+              ``p`` has rate ``p``, to first order.
+            - 'C' (Pauli-correlation): ``C_{P,Q}[rho] = P rho Q + Q rho P
+              - 1/2 {{P, Q}, rho}``.
+            - 'A' (active): ``A_{P,Q}[rho] = i(P rho Q - Q rho P + 1/2
+              {[P, Q], rho})``.
+
+            So that ``L = sum_P h_P H_P + s_P S_P + sum_{P<Q} c_PQ C_PQ +
+            a_PQ A_PQ``. To first order, the ``generator_infidelity``
+            (see ``error_budget``) is the entanglement infidelity.
+
+            Rows are indexed by ('Mode', 'Gate', 'Type', 'Pauli'), where
+            'Pauli' is the Pauli label ('XI') or, for 'C' and 'A', a
+            comma-separated pair ('XI,YI'). The first character of a
+            Pauli label acts on the first qubit of the gate set. The
+            single 'Rate' column holds ufloats for modes with error bars,
+            e.g. ``rates.loc[('CPTPLND', 'Gcphase:0:1', 'H', 'ZZ'),
+            'Rate']``.
+
+            Returns:
+                pd.DataFrame: rate of every elementary error generator,
+                    for each mode and gate.
+            """
+            index, rates = [], []
+            for mode, gates in self._metric_by_mode(
+                'error_generator_rates'
+            ).items():
+                labels = _errorgen_projector(self.models[mode].dim)[0]
+                for gate, values in gates.items():
+                    index.extend(
+                        (mode, gate, typ, pauli) for typ, pauli in labels
+                    )
+                    rates.extend(values)
+            return pd.DataFrame(
+                {'Rate': rates},
+                index=pd.MultiIndex.from_tuples(
+                    index, names=['Mode', 'Gate', 'Type', 'Pauli']
+                ),
+            )
+
+        @cached_property
+        def generator_infidelity(self) -> GateMetrics:
+            """Generator infidelity for the gates in the gate set.
+
+            ``eps + theta^2`` (Madzik et al., arXiv:2106.03082;
+            Blume-Kohout et al., arXiv:2103.01928), with the
+            J-probability ``eps = sum_P s_P`` and the J-amplitude
+            ``theta`` of the error generator, from all of its 'H', 'C',
+            and 'A' rates (``theta = sqrt(sum_P h_P^2)`` if there are no
+            'C' and 'A' rates). To first order, the entanglement
+            infidelity. See ``error_budget`` for its definition and
+            breakdown.
+
+            Returns:
+                Dict[str, Dict[str, float | UFloat]]: generator infidelity
+                    for each gate in the gate set for each model. Values
+                    are ufloats for modes with error bars.
+            """
+            return self._metric_by_mode('generator_infidelity')
+
         @property
         def germs(self) -> Sequence[Circuit] | None:
             """GST germs.
@@ -603,6 +809,29 @@ def GST(
                 ExplicitOpModel | None: GST target model.
             """
             return self._target_model
+
+        @cached_property
+        def total_error(self) -> GateMetrics:
+            """Total error for the gates in the gate set.
+
+            ``eps + theta`` (Madzik et al., arXiv:2106.03082;
+            Blume-Kohout et al., arXiv:2103.01928), with the
+            J-probability ``eps = sum_P s_P`` and the J-amplitude
+            ``theta`` of the error generator, from all of its 'H', 'C',
+            and 'A' rates. It approximates the maximal rate at which the
+            errors can add up in any circuit (worst case; the diamond
+            norm is ``O(eps + theta)``), whereas ``generator_infidelity``
+            is their average impact in a random circuit. It can
+            underestimate the diamond norm, e.g. for commuting coherent
+            errors or amplitude damping; see ``diamond_norm`` for its
+            exact value. See ``error_budget`` for its breakdown.
+
+            Returns:
+                Dict[str, Dict[str, float | UFloat]]: total error for each
+                    gate in the gate set for each model. Values are ufloats
+                    for modes with error bars.
+            """
+            return self._metric_by_mode('total_error')
 
         @cached_property
         def unitarity(self) -> GateMetrics:
@@ -944,6 +1173,9 @@ def GST(
                     split_ufloat_columns(self.summary), 'summary'
                 )
                 self._data_manager.save_to_csv(
+                    split_ufloat_columns(self.error_budget), 'error_budget'
+                )
+                self._data_manager.save_to_csv(
                     split_ufloat_columns(self.error_generator_rates),
                     'error_generator_rates'
                 )
@@ -973,7 +1205,9 @@ def GST(
             clear_output(wait=True)
 
         def plot(self) -> None:
-            """Display the summary table, then plot the PTMs."""
+            """Display the summary table, then plot the error budget and
+            the PTMs.
+            """
             # Show every metric column, also when printed to a terminal.
             with pd.option_context('display.max_columns', None):
                 display(
@@ -982,6 +1216,7 @@ def GST(
                     )
                 )
             print("\n")
+            self.plot_error_budget()
 
             save_path = self._data_manager._save_path
             basis_state = {
@@ -1146,6 +1381,171 @@ def GST(
                     fig.savefig(save_path + f"{model.replace(' ', '')}.pdf")
                     fig.savefig(save_path + f"{model.replace(' ', '')}.svg")
                 plt.close(fig)
+
+        def plot_error_budget(self) -> None:
+            """Plot the error budget of each gate, for each fitted mode.
+
+            As in Fig. 3a of Madzik et al. (arXiv:2106.03082): one bar per
+            gate, whose height is its ``total_error``, stacked from the
+            stochastic ('S', orange), Hamiltonian ('H', blue), and then
+            correlation and active ('C+A', green) contributions of each
+            support in ``error_budget``. A thick solid black line marks
+            each gate's ``total_error`` (the top of its bar) and a thick
+            dashed black line its ``generator_infidelity``. With error
+            bars, both lines show their 1 sigma error bars. Negative
+            stochastic rates (possible for non-CP modes such as 'full
+            TP') stack below zero. The 'Target' mode, which has no
+            errors, is not plotted.
+            """
+            modes = [mode for mode in self.models if mode != 'Target']
+            if not modes:
+                return
+            budget = self.error_budget
+            save_path = self._data_manager._save_path
+
+            n_gates = max(
+                len(budget.loc[mode].index.unique('Gate')) for mode in modes
+            )
+            fig, axes = plt.subplots(
+                1, len(modes), squeeze=False, sharey=True, layout='constrained',
+                figsize=(max(4, 0.9 * n_gates + 2) * len(modes), 4.5),
+            )
+            pfig = make_subplots(
+                rows=1, cols=len(modes), shared_yaxes=True,
+                subplot_titles=modes, horizontal_spacing=0.05,
+            )
+
+            for k, mode in enumerate(modes):
+                ax = axes[0, k]
+                gates, segments = _error_budget_segments(budget, mode)
+                x = np.arange(len(gates))
+                n_shades = len(_support_names(self.models[mode]))
+                shades = np.linspace(0.4, 0.8, n_shades)
+                colors = {
+                    'S': plt.cm.Oranges(shades),
+                    'H': plt.cm.Blues(shades),
+                    'C+A': plt.cm.Greens(shades),
+                }
+                positive = np.zeros(len(gates))
+                negative = np.zeros(len(gates))
+                for i, (typ, support, segment) in enumerate(segments):
+                    values = 100 * unumpy.nominal_values(segment)  # %
+                    errs = 100 * unumpy.std_devs(segment)
+                    color = colors[typ][i % n_shades]
+                    name = f'{_BUDGET_TYPE_NAMES[typ]} {support}'
+                    bottom = np.where(values >= 0, positive, negative)
+                    ax.bar(
+                        x, values, bottom=bottom, width=_BUDGET_BAR_WIDTH,
+                        color=color, label=name if k == 0 else None,
+                    )
+                    positive += np.where(values >= 0, values, 0)
+                    negative += np.where(values < 0, values, 0)
+                    pfig.add_trace(
+                        go.Bar(
+                            x=x, y=values, name=name, customdata=gates,
+                            width=_BUDGET_BAR_WIDTH,
+                            marker_color=to_hex(color),
+                            legendgroup=name, showlegend=k == 0,
+                            hovertext=[
+                                _hover_text(gate, name, value, err)
+                                for gate, value, err
+                                in zip(gates, values, errs, strict=True)
+                            ],
+                            hovertemplate='%{hovertext}<extra></extra>',
+                        ),
+                        row=1, col=k + 1,
+                    )
+
+                # Each metric is a thick line across its gate's bar: solid
+                # for the total error (the top of the bar) and dashed for
+                # the generator infidelity. In plotly, each line is drawn
+                # through 3 points (left edge, center, right edge), with
+                # None between gates and the error bar on the center.
+                half = _BUDGET_BAR_WIDTH / 2
+                line_x = np.column_stack(
+                    [x - half, x, x + half, np.full(len(x), np.nan)]
+                ).ravel()
+                for metric, dash, label in (
+                    ('total_error', 'solid', 'Total Error'),
+                    ('generator_infidelity', 'dash', 'Generator Infidelity'),
+                ):
+                    values = [getattr(self, metric)[mode][g] for g in gates]
+                    y = 100 * unumpy.nominal_values(values)
+                    err = 100 * unumpy.std_devs(values)
+                    has_err = bool(np.any(err > 0))
+                    ax.hlines(
+                        y, x - half, x + half, colors='k', linewidth=3,
+                        linestyles='solid' if dash == 'solid' else 'dashed',
+                        label=label if k == 0 else None, zorder=3,
+                    )
+                    if has_err:
+                        ax.errorbar(
+                            x, y, yerr=err, fmt='none', ecolor='k',
+                            capsize=3, zorder=3,
+                        )
+                    line_y = np.column_stack(
+                        [y, y, y, np.full(len(y), np.nan)]
+                    ).ravel()
+                    line_err = np.column_stack([
+                        np.zeros(len(err)), err, np.zeros(len(err)),
+                        np.zeros(len(err)),
+                    ]).ravel()
+                    texts = [
+                        _hover_text(gate, label, value, e)
+                        for gate, value, e in zip(gates, y, err, strict=True)
+                    ]
+                    line_text = [
+                        t for text in texts for t in (text, text, text, '')
+                    ]
+                    pfig.add_trace(
+                        go.Scatter(
+                            x=line_x, y=line_y, mode='lines', name=label,
+                            line={'color': 'black', 'width': 4, 'dash': dash},
+                            error_y={
+                                'array': line_err, 'visible': has_err,
+                                'color': 'black',
+                            },
+                            connectgaps=False,
+                            legendgroup=label, showlegend=k == 0,
+                            hovertext=line_text,
+                            hovertemplate='%{hovertext}<extra></extra>',
+                        ),
+                        row=1, col=k + 1,
+                    )
+                pfig.update_xaxes(
+                    tickvals=x, ticktext=gates, tickangle=-45,
+                    row=1, col=k + 1,
+                )
+
+                # Zero-height segments on top of a bar make its top a
+                # sticky y-limit, which would clip the total error line.
+                ax.use_sticky_edges = False
+                ax.margins(y=0.05)
+                ax.axhline(0, color='k', linewidth=0.5)
+                ax.set_xticks(x, gates, rotation=45, ha='right')
+                ax.set_title(mode)
+            axes[0, 0].set_ylabel('Error (%)')
+            fig.legend(loc='outside right center', frameon=False)
+            fig.suptitle('Error Budget', fontsize=15)
+
+            pfig.update_layout(
+                barmode='relative',
+                title={'text': 'Error Budget'},
+                height=450,
+                width=max(450, 80 * n_gates + 200) * len(modes) + 200,
+            )
+            pfig.update_yaxes(title_text='Error (%)', row=1, col=1)
+            pfig.show(config={
+                'toImageButtonOptions': {
+                    'format': 'png', 'filename': 'error_budget', 'scale': 10
+                }
+            })
+
+            if Settings.save_data:
+                fig.savefig(save_path + 'error_budget.png', dpi=600)
+                fig.savefig(save_path + 'error_budget.pdf')
+                fig.savefig(save_path + 'error_budget.svg')
+            plt.close(fig)
 
         def final(self) -> None:
             """Final method."""
@@ -1393,6 +1793,47 @@ def SimultaneousGST(
             return self._gst_property_by_qubit_label('entanglement_infidelity')
 
         @property
+        def error_budget(self) -> pd.DataFrame:
+            """Error budget of each gate, for each qubit label.
+
+            The ``error_budget`` of each qubit label's GST, stacked with an
+            extra outer 'Qubits' row level.
+
+            Returns:
+                pd.DataFrame: 'generator_infidelity' and 'total_error'
+                    contributions for each qubit label, mode, gate, type,
+                    and support.
+            """
+            return pd.concat(
+                self._gst_property_by_qubit_label('error_budget'),
+                names=['Qubits'],
+            )
+
+        @property
+        def error_generator(self) -> Dict[Any, Any]:
+            return self._gst_property_by_qubit_label('error_generator')
+
+        @property
+        def error_generator_rates(self) -> pd.DataFrame:
+            """Elementary error generator rates, for each qubit label.
+
+            The ``error_generator_rates`` of each qubit label's GST,
+            stacked with an extra outer 'Qubits' row level.
+
+            Returns:
+                pd.DataFrame: error generator rates for each qubit label,
+                    mode, gate, type, and Pauli.
+            """
+            return pd.concat(
+                self._gst_property_by_qubit_label('error_generator_rates'),
+                names=['Qubits'],
+            )
+
+        @property
+        def generator_infidelity(self) -> Dict[Any, Any]:
+            return self._gst_property_by_qubit_label('generator_infidelity')
+
+        @property
         def germs(self) -> Dict[Any, Any]:
             return self._gst_property_by_qubit_label('germs')
 
@@ -1468,6 +1909,10 @@ def SimultaneousGST(
         @property
         def target_model(self) -> Dict[Any, Any]:
             return self._gst_property_by_qubit_label('target_model')
+
+        @property
+        def total_error(self) -> Dict[Any, Any]:
+            return self._gst_property_by_qubit_label('total_error')
 
         @property
         def unitarity(self) -> Dict[Any, Any]:
@@ -2837,6 +3282,18 @@ def _metric_label_functions(
     for gl in model.operations:
         if name == 'ptm':
             fn = partial(_dense_op, gl=gl)
+        elif name == 'error_generator_rates':
+            fn = partial(
+                _op_errorgen_rates,
+                target_op=target.operations[gl].to_dense(),
+                gl=gl
+            )
+        elif name == 'error_budget':
+            fn = partial(
+                _op_error_budget,
+                target_op=target.operations[gl].to_dense(),
+                gl=gl
+            )
         elif name == 'unitarity':
             fn = partial(_op_unitarity, gl=gl)
         else:
@@ -2890,6 +3347,508 @@ def _op_metric(
 ) -> float:
     """``metric(target_op, op, 'pp')`` for gate ``gl`` of ``model``."""
     return metric(target_op, model.operations[gl].to_dense(), 'pp')
+
+
+def _op_errorgen_rates(
+    model: ExplicitOpModel, target_op: NDArray, gl: Any
+) -> NDArray:
+    """Elementary error generator rates of gate ``gl`` of ``model``.
+
+    Args:
+        model (ExplicitOpModel): model containing gate ``gl``.
+        target_op (NDArray): target PTM of the gate, in the 'pp' basis.
+        gl (Any): gate label.
+
+    Returns:
+        NDArray: rates, ordered as the labels of ``_errorgen_projector``.
+    """
+    return _errorgen_rates(
+        _error_generator(model.operations[gl].to_dense(), target_op)
+    )
+
+
+def _op_error_budget(
+    model: ExplicitOpModel, target_op: NDArray, gl: Any
+) -> NDArray:
+    """Error budget of gate ``gl`` of ``model`` (see ``_error_budget``).
+
+    Args:
+        model (ExplicitOpModel): model containing gate ``gl``.
+        target_op (NDArray): target PTM of the gate, in the 'pp' basis.
+        gl (Any): gate label.
+
+    Returns:
+        NDArray: error budget, of shape ``(3 * n_supports, 2)``.
+    """
+    return _error_budget(_op_errorgen_rates(model, target_op, gl))
+
+
+def _generator_infidelity(
+    target_op: NDArray, op: NDArray, mx_basis: str = 'pp'
+) -> float:
+    """Generator infidelity ``eps + theta^2`` of ``op``.
+
+    With the J-probability ``eps = sum_P s_P`` and J-amplitude ``theta``
+    of its error generator (arXiv:2103.01928; see ``_error_budget``).
+    Called like the pyGSTi gate metrics in ``_GATE_METRICS``.
+
+    Example:
+        >>> from pygsti.modelpacks import smq1Q_XYI
+        >>> target = smq1Q_XYI.target_model()
+        >>> T = target.operations['Gxpi2', 0].to_dense()
+        >>> G = target.depolarize(op_noise=0.03).operations[
+        ...     'Gxpi2', 0].to_dense()
+        >>> round(_generator_infidelity(T, G), 6)  # 3 * -log(0.97) / 4
+        0.022844
+
+    Args:
+        target_op (NDArray): target PTM, in the 'pp' basis.
+        op (NDArray): estimated PTM, in the 'pp' basis.
+        mx_basis (str, optional): basis of the PTMs; must be 'pp'.
+            Defaults to 'pp'.
+
+    Returns:
+        float: generator infidelity.
+    """
+    _check_pp_basis(mx_basis)
+    budget = _error_budget(_errorgen_rates(_error_generator(op, target_op)))
+    return float(budget[:, 0].sum())
+
+
+def _total_error(
+    target_op: NDArray, op: NDArray, mx_basis: str = 'pp'
+) -> float:
+    """Total error ``eps + theta`` of ``op``.
+
+    With the J-probability ``eps = sum_P s_P`` and J-amplitude ``theta``
+    of its error generator (arXiv:2103.01928; see ``_error_budget``).
+    Called like the pyGSTi gate metrics in ``_GATE_METRICS``.
+
+    Example:
+        >>> import scipy.linalg as sl
+        >>> from pygsti.tools import unitary_to_pauligate
+        >>> # Z over-rotation by 0.02 rad: theta = h_Z = 0.01.
+        >>> U = sl.expm(-1j * 0.01 * np.diag([1, -1]))
+        >>> G = unitary_to_pauligate(U)
+        >>> round(_total_error(np.eye(4), G), 6)
+        0.01
+        >>> round(_generator_infidelity(np.eye(4), G), 6)
+        0.0001
+
+    Args:
+        target_op (NDArray): target PTM, in the 'pp' basis.
+        op (NDArray): estimated PTM, in the 'pp' basis.
+        mx_basis (str, optional): basis of the PTMs; must be 'pp'.
+            Defaults to 'pp'.
+
+    Returns:
+        float: total error.
+    """
+    _check_pp_basis(mx_basis)
+    budget = _error_budget(_errorgen_rates(_error_generator(op, target_op)))
+    return float(budget[:, 1].sum())
+
+
+def _check_pp_basis(mx_basis: Any) -> None:
+    """Raise unless ``mx_basis`` is the Pauli-product basis 'pp'.
+
+    Args:
+        mx_basis (Any): basis of a PTM.
+
+    Raises:
+        ValueError: if ``mx_basis`` is not 'pp'.
+    """
+    if mx_basis != 'pp':
+        raise ValueError(
+            f"Error generator rates need PTMs in the 'pp' basis, not "
+            f"{mx_basis!r}."
+        )
+
+
+def _error_budget(rates: NDArray) -> NDArray:
+    """Error budget of a gate, by error type and support.
+
+    Rows are ``(type, support)`` for each type in ``_BUDGET_TYPES`` and
+    each support of ``_error_budget_supports``; columns are the
+    contributions to ``_BUDGET_METRICS``. With the J-amplitudes
+    ``alpha_R`` of the rates (``_jamiolkowski_amplitudes``), whose
+    imaginary part ``-h_R`` comes from the 'H' rates and real part
+    ``ca_R`` from the 'C' and 'A' rates:
+
+    ::
+
+        row (type, support)   generator_infidelity   total_error
+        ('H', support)        sum_R h_R^2            sum_R h_R^2 / theta
+        ('S', support)        sum_P s_P              sum_P s_P
+        ('C+A', support)      sum_R ca_R^2           sum_R ca_R^2 / theta
+
+    summed over the Paulis ``P`` or ``R`` acting on that support, with
+    ``theta^2 = sum_R |alpha_R|^2`` over all Paulis. Each column sums to
+    ``eps + theta^2`` and ``eps + theta``, respectively.
+
+    Example:
+        >>> labels, _ = _errorgen_projector(16)
+        >>> _error_budget_supports(16)  # Q_a, Q_b, Q_aQ_b
+        ((0,), (1,), (0, 1))
+        >>> # A(IX,IY) adds an amplitude on IZ (support Q_b); C(XI,YI) of
+        >>> # anticommuting Paulis adds none.
+        >>> known = {('H', 'ZZ'): 0.03, ('H', 'IZ'): 0.024,
+        ...          ('S', 'ZI'): 0.001, ('A', 'IX,IY'): 0.032,
+        ...          ('C', 'XI,YI'): 0.5}
+        >>> rates = np.array([known.get(label, 0.0) for label in labels])
+        >>> _error_budget(rates).round(6)  # theta = 0.05
+        array([[0.      , 0.      ],
+               [0.000576, 0.01152 ],
+               [0.0009  , 0.018   ],
+               [0.001   , 0.001   ],
+               [0.      , 0.      ],
+               [0.      , 0.      ],
+               [0.      , 0.      ],
+               [0.001024, 0.02048 ],
+               [0.      , 0.      ]])
+
+    Args:
+        rates (NDArray): error generator rates, ordered as the labels of
+            ``_errorgen_projector``.
+
+    Returns:
+        NDArray: error budget, of shape ``(3 * n_supports, 2)``.
+    """
+    dim = int(round(np.sqrt(len(rates) + 0.25) + 0.5))  # n = d2 (d2 - 1)
+    labels = _errorgen_projector(dim)[0]
+    supports = _error_budget_supports(dim)
+    paulis, amplitudes = _jamiolkowski_amplitudes(dim)
+    sums = {
+        (typ, support): 0.0 for typ in _BUDGET_TYPES for support in supports
+    }
+    for (typ, pauli), rate in zip(labels, rates, strict=True):
+        if typ == 'S':
+            sums['S', _pauli_support(pauli)] += rate
+    for pauli, alpha in zip(paulis, amplitudes @ rates, strict=True):
+        sums['H', _pauli_support(pauli)] += alpha.imag**2
+        sums['C+A', _pauli_support(pauli)] += alpha.real**2
+    theta = np.sqrt(sum(
+        value for (typ, _), value in sums.items() if typ != 'S'
+    ))
+    budget = np.empty((len(sums), 2))
+    for k, ((typ, _), value) in enumerate(sums.items()):
+        amplitude_share = 0.0 if theta == 0 else value / theta
+        budget[k] = (value, value if typ == 'S' else amplitude_share)
+    return budget
+
+
+@cache
+def _jamiolkowski_amplitudes(dim: int) -> Tuple[List[str], NDArray]:
+    """J-amplitude of each elementary error generator, on each Pauli.
+
+    The J-amplitude of an error generator ``L`` (arXiv:2103.01928, Eq.
+    41) is ``theta = ||(1 - |Psi><Psi|) rho_J(L) |Psi>||``, with
+    ``rho_J(L) = (L x 1)[|Psi><Psi|]`` its Choi state and ``|Psi>`` the
+    maximally entangled state. Expanding ``rho_J(L) |Psi>`` in the
+    orthonormal states ``(R x 1)|Psi>`` of the non-identity Paulis ``R``
+    gives ``theta^2 = sum_R |alpha_R|^2``, where
+
+    ::
+
+        alpha_R = <Psi| (R x 1) rho_J(L) |Psi>
+                = (1/d^2) sum_ij <i| R L(|i><j|) |j>
+
+    is linear in ``L``. Row ``R``, column ``k`` of the returned matrix is
+    ``alpha_R`` of the ``k``-th elementary generator, so that ``matrix @
+    rates`` gives the amplitudes of a rate vector. ``H_R`` contributes
+    ``-i`` to ``R``, 'C' (for commuting) and 'A' (for anticommuting)
+    generators of ``P, Q`` contribute ``+-1`` to ``R ~ PQ``, and 'S'
+    generators contribute nothing (they only shift the identity, i.e.
+    the J-probability).
+
+    Example:
+        >>> paulis, amplitudes = _jamiolkowski_amplitudes(4)
+        >>> labels, _ = _errorgen_projector(4)
+        >>> paulis, amplitudes.shape
+        (['X', 'Y', 'Z'], (3, 12))
+        >>> for label in [('H', 'X'), ('S', 'X'), ('C', 'X,Y'),
+        ...               ('A', 'X,Y')]:
+        ...     print(label, amplitudes[:, labels.index(label)].round(3))
+        ('H', 'X') [0.-1.j 0.+0.j 0.+0.j]
+        ('S', 'X') [0.+0.j 0.+0.j 0.+0.j]
+        ('C', 'X,Y') [0.+0.j 0.+0.j 0.+0.j]
+        ('A', 'X,Y') [ 0.+0.j  0.+0.j -1.+0.j]
+
+    Args:
+        dim (int): superoperator dimension, e.g. 4 for one qubit.
+
+    Returns:
+        Tuple[List[str], NDArray]: the non-identity Paulis ``R``, and the
+            (read-only) matrix of shape ``(len(R), n_rates)``.
+    """
+    labels = _errorgen_projector(dim)[0]
+    generators = {
+        (typ, ','.join(label.basis_element_labels)): np.asarray(generator)
+        for typ in _ERRORGEN_TYPES
+        for label, generator in elementary_errorgens(dim, typ, 'PP').items()
+    }
+    d = int(round(np.sqrt(dim)))
+    basis = Basis.cast('PP', dim)
+    paulis = list(basis.labels[1:])
+    pauli_matrices = np.array(basis.elements[1:])
+    superops = np.array(
+        [generators[label] for label in labels]
+    ).reshape(len(labels), d, d, d, d)
+    amplitudes = np.einsum(
+        'rim,kmjij->rk', pauli_matrices, superops
+    ) / d**2
+    amplitudes.flags.writeable = False
+    return paulis, amplitudes
+
+
+def _pauli_support(pauli: str) -> Tuple[int, ...]:
+    """Positions of the non-identity factors of a Pauli label.
+
+    Example:
+        >>> _pauli_support('XIZ')
+        (0, 2)
+
+    Args:
+        pauli (str): Pauli label, e.g. 'XI'.
+
+    Returns:
+        Tuple[int, ...]: qubit positions the Pauli acts on.
+    """
+    return tuple(i for i, p in enumerate(pauli) if p != 'I')
+
+
+def _error_budget_segments(
+    budget: pd.DataFrame, mode: str
+) -> Tuple[List[str], List[Tuple[str, str, NDArray]]]:
+    """Stacked-bar segments of the error budget of one mode.
+
+    The 'total_error' contributions of ``GST.error_budget`` for ``mode``,
+    as one segment per (type, support): stochastic ('S') first, then
+    Hamiltonian ('H'), then correlation and active ('C+A'), each over
+    the supports in budget order (types missing from ``budget`` are
+    skipped). Each segment holds the contribution of every gate (ufloats
+    when the budget has error bars).
+
+    Example:
+        >>> budget = pd.DataFrame(
+        ...     {'generator_infidelity': [1e-6, 0.002, 4e-6, 0.001],
+        ...      'total_error': [0.001, 0.002, 0.002, 0.001]},
+        ...     index=pd.MultiIndex.from_tuples(
+        ...         [('CPTPLND', g, t, 'Q0') for g in ('Gx', 'Gy')
+        ...          for t in ('H', 'S')],
+        ...         names=['Mode', 'Gate', 'Type', 'Support'],
+        ...     ),
+        ... )
+        >>> gates, segments = _error_budget_segments(budget, 'CPTPLND')
+        >>> gates
+        ['Gx', 'Gy']
+        >>> [(typ, support, values.tolist())
+        ...  for typ, support, values in segments]
+        [('S', 'Q0', [0.002, 0.001]), ('H', 'Q0', [0.001, 0.002])]
+
+    Args:
+        budget (pd.DataFrame): ``GST.error_budget``.
+        mode (str): GST mode.
+
+    Returns:
+        Tuple[List[str], List[Tuple[str, str, NDArray]]]: the gates, and
+            the (type, support, contribution of each gate) segments.
+    """
+    total = budget.loc[mode, 'total_error']
+    gates = list(total.index.unique('Gate'))
+    supports = list(total.index.unique('Support'))
+    types = set(total.index.unique('Type'))
+    segments = []
+    for typ in [typ for typ in ('S', 'H', 'C+A') if typ in types]:
+        for support in supports:
+            values = [total.loc[(gate, typ, support)] for gate in gates]
+            segments.append((typ, support, np.array(values)))
+    return gates, segments
+
+
+def _hover_text(gate: str, name: str, value: float, err: float) -> str:
+    """Hover text of one gate's value in the error budget plot.
+
+    Example:
+        >>> _hover_text('Gxpi2:0', 'Total Error', 7.83112, 0.26201)
+        'Gxpi2:0<br>Total Error: 7.8311 ± 0.2620%'
+        >>> _hover_text('Gxpi2:0', 'Total Error', 7.83112, 0.0)
+        'Gxpi2:0<br>Total Error: 7.8311%'
+
+    Args:
+        gate (str): gate label.
+        name (str): name of the plotted quantity.
+        value (float): value, in %.
+        err (float): 1 sigma error bar, in % (omitted when 0).
+
+    Returns:
+        str: the hover text.
+    """
+    text = f'{gate}<br>{name}: {value:.4f}'
+    if err > 0:
+        text += f' ± {err:.4f}'
+    return text + '%'
+
+
+@cache
+def _error_budget_supports(dim: int) -> Tuple[Tuple[int, ...], ...]:
+    """Supports of the error budget: every nonempty set of qubits.
+
+    Each support is a tuple of qubit positions in the Pauli labels of
+    ``_errorgen_projector(dim)``, ordered by size, then lexicographically.
+
+    Example:
+        >>> _error_budget_supports(4)
+        ((0,),)
+        >>> _error_budget_supports(64)
+        ((0,), (1,), (2,), (0, 1), (0, 2), (1, 2), (0, 1, 2))
+
+    Args:
+        dim (int): superoperator dimension, e.g. 4 for one qubit.
+
+    Returns:
+        Tuple[Tuple[int, ...], ...]: supports.
+    """
+    n_qubits = len(_errorgen_projector(dim)[0][0][1])
+    return tuple(
+        support
+        for size in range(1, n_qubits + 1)
+        for support in combinations(range(n_qubits), size)
+    )
+
+
+def _support_names(model: ExplicitOpModel) -> List[str]:
+    """Names of the error budget supports of a model, e.g. 'Q3Q4'.
+
+    Each support is named by the labels of its qubits in the model's state
+    space, falling back to their positions if the state space has no
+    single set of qubit labels.
+
+    Example:
+        >>> from pygsti.modelpacks import smq2Q_XYCPHASE
+        >>> _support_names(smq2Q_XYCPHASE.target_model(qubit_labels=(3, 4)))
+        ['Q3', 'Q4', 'Q3Q4']
+
+    Args:
+        model (ExplicitOpModel): GST model.
+
+    Returns:
+        List[str]: name of each support of ``_error_budget_supports``.
+    """
+    supports = _error_budget_supports(model.dim)
+    try:
+        qubits = model.state_space.sole_tensor_product_block_labels
+    except (AttributeError, AssertionError, ValueError):
+        qubits = range(len(supports[-1]))
+    if len(qubits) != len(supports[-1]):
+        qubits = range(len(supports[-1]))
+    return [
+        ''.join(f'Q{qubits[i]}' for i in support) for support in supports
+    ]
+
+
+def _error_generator(op: NDArray, target_op: NDArray) -> NDArray:
+    """Post-gate error generator ``L = log(op target_op^-1)``.
+
+    pyGSTi's 'logGTi' error generator, so that ``op = exp(L) target_op``.
+    If ``op`` is far from ``target_op``, pyGSTi falls back to an
+    approximate real log (with a warning). If that fails too, a warning
+    is logged and a NaN matrix returned, so that one bad gate does not
+    stop the rates of the others.
+
+    Example:
+        >>> from pygsti.modelpacks import smq1Q_XYI
+        >>> target = smq1Q_XYI.target_model()
+        >>> T = target.operations['Gxpi2', 0].to_dense()
+        >>> G = target.depolarize(op_noise=0.03).operations[
+        ...     'Gxpi2', 0].to_dense()
+        >>> np.round(np.diag(_error_generator(G, T)), 4)  # log(0.97)
+        array([ 0.    , -0.0305, -0.0305, -0.0305])
+
+    Args:
+        op (NDArray): estimated PTM, in the 'pp' basis.
+        target_op (NDArray): target PTM, in the 'pp' basis.
+
+    Returns:
+        NDArray: error generator, in the 'pp' basis.
+    """
+    try:
+        return op_error_generator(op, target_op, 'pp', 'logGTi')
+    except (ValueError, np.linalg.LinAlgError):
+        logger.warning(
+            " Could not take the error generator (matrix log) of a gate; "
+            "its error generator rates are NaN."
+        )
+        return np.full(op.shape, np.nan)
+
+
+def _errorgen_rates(errorgen: NDArray) -> NDArray:
+    """Project an error generator onto the elementary error generators.
+
+    Equivalent to pyGSTi's ``project_errorgen(errorgen, typ, 'PP', 'pp')``
+    for each type in ``_ERRORGEN_TYPES``, concatenated, but with the dual
+    elementary error generators precomputed (``_errorgen_projector``),
+    which keeps the finite-difference Hessian error bars cheap.
+
+    Example:
+        >>> import scipy.linalg as sl
+        >>> from pygsti.tools import unitary_to_pauligate
+        >>> # A Z over-rotation by 0.02 rad, exp(-i 0.01 Z):
+        >>> U = sl.expm(-1j * 0.01 * np.diag([1, -1]))
+        >>> L = sl.logm(unitary_to_pauligate(U)).real
+        >>> labels, _ = _errorgen_projector(4)
+        >>> rates = _errorgen_rates(L)
+        >>> {
+        ...     lbl: round(float(r), 6)
+        ...     for lbl, r in zip(labels, rates) if abs(r) > 1e-9
+        ... }
+        {('H', 'Z'): 0.01}
+
+    Args:
+        errorgen (NDArray): error generator, in the 'pp' basis.
+
+    Returns:
+        NDArray: rates, ordered as the labels of ``_errorgen_projector``.
+    """
+    projector = _errorgen_projector(errorgen.shape[0])[1]
+    return (projector @ change_basis(errorgen, 'pp', 'std').ravel()).real
+
+
+@cache
+def _errorgen_projector(
+    dim: int
+) -> Tuple[List[Tuple[str, str]], NDArray]:
+    """Labels and stacked duals of the elementary error generators.
+
+    Row ``k`` of the projector is the complex conjugate of the flattened
+    dual of the ``k``-th elementary error generator (in the 'std' basis),
+    so that ``projector @ L_std.ravel()`` gives every rate of ``L`` at
+    once. The labels are ``(type, paulis)`` for each type in
+    ``_ERRORGEN_TYPES``, in pyGSTi's order, with the pair of Paulis of a
+    'C' or 'A' generator joined by a comma.
+
+    Example:
+        >>> labels, projector = _errorgen_projector(16)  # two qubits
+        >>> len(labels), projector.shape  # 15 H + 15 S + 105 C + 105 A
+        (240, (240, 256))
+        >>> labels[0], labels[15], labels[30]
+        (('H', 'IX'), ('S', 'IX'), ('C', 'IX,IY'))
+
+    Args:
+        dim (int): superoperator dimension, e.g. 4 for one qubit.
+
+    Returns:
+        Tuple[List[Tuple[str, str]], NDArray]: the labels, and the
+            (read-only) projector of shape ``(len(labels), dim**2)``.
+    """
+    labels, rows = [], []
+    for typ in _ERRORGEN_TYPES:
+        for label, dual in elementary_errorgens_dual(dim, typ, 'PP').items():
+            labels.append((typ, ','.join(label.basis_element_labels)))
+            rows.append(np.conj(np.asarray(dual)).ravel())
+    projector = np.array(rows)
+    projector.flags.writeable = False
+    return labels, projector
 
 
 def _dense_instrument_member(

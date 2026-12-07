@@ -41,6 +41,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   saved as `summary.csv`, with each metric's value in a `<metric>`
   column and, with error bars, its error in a `<metric> Uncertainty`
   column (see `qcal.utils.split_ufloat_columns`).
+- GST error generators. `GST.error_generator[mode][gate]` is the
+  post-gate error generator `L = log(G T^-1)` of each estimated gate
+  (pyGSTi's 'logGTi', so `G = exp(L) T`), in the 'pp' basis.
+  `GST.error_generator_rates` projects it onto pyGSTi's elementary error
+  generators (Blume-Kohout et al., PRX Quantum 3, 020335 (2022)):
+  Hamiltonian ('H'), Pauli-stochastic ('S'), Pauli-correlation ('C'), and
+  active ('A') rates. It is a DataFrame with one 'Rate' column and rows
+  indexed by ('Mode', 'Gate', 'Type', 'Pauli'), e.g.
+  `('CPTPLND', 'Gcphase:0:1', 'H', 'ZZ')`. With error bars, the rates of
+  every fitted mode are `ufloat`s. `SimultaneousGST` stacks them with an
+  outer 'Qubits' level. With `Settings.save_data`, they are saved as
+  `error_generator_rates.csv`, with `Rate` and (with error bars)
+  `Rate Uncertainty` columns.
+- GST error budgets (Mądzik et al., Nature 601, 348 (2022),
+  arXiv:2106.03082), using the error metrics of Blume-Kohout et al.,
+  PRX Quantum 3, 020335 (2022) (arXiv:2103.01928). From all the error
+  generator rates, with the J-probability `eps = sum s_P` and the
+  J-amplitude `theta` (the norm of the error generator's Choi state
+  outside the ideal state, which includes the H, C, and A rates;
+  `theta = sqrt(sum h_P^2)` without C and A):
+  - `GST.generator_infidelity`: `eps + theta^2`, to first order the
+    entanglement infidelity (average-case error).
+  - `GST.total_error`: `eps + theta`, which approximates the worst-case
+    rate at which errors add up in any circuit. It can underestimate
+    the diamond norm (e.g. for commuting coherent errors or amplitude
+    damping); `diamond_norm` gives its exact value.
+  - `GST.error_budget`: a DataFrame that breaks both down by error type
+    ('H' Hamiltonian, 'S' stochastic, 'C+A' Pauli-correlation and
+    active, e.g. the non-unital part of T1 decay) and by the qubits the
+    errors act on (e.g. 'Q3', 'Q4', 'Q3Q4'), as in Fig. 3 of Mądzik et
+    al., with rows indexed by ('Mode', 'Gate', 'Type', 'Support') and
+    columns 'generator_infidelity' and 'total_error'. `theta` is split
+    among the H and C+A rows in proportion to their squared amplitudes,
+    so each gate's rows add up to its `generator_infidelity` and
+    `total_error`. C and A are reported together because their
+    amplitudes can cancel each other (H never interferes with them).
+
+  All three have error bars when `error_bar_method` is set, and
+  `SimultaneousGST` has them too. `generator_infidelity` and
+  `total_error` are also new columns of `GST.summary`. With
+  `Settings.save_data`, the budget is saved as `error_budget.csv`.
+
+  `GST.plot_error_budget()` plots the budget as in Fig. 3a of the paper:
+  for each fitted mode, one bar per gate stacked from the stochastic,
+  Hamiltonian, and C+A contributions of each support up to its total error,
+  with a marker at its generator infidelity (and 1-sigma error bars, if
+  computed). `GST.plot()` now shows it between the summary table and the
+  PTMs, and with `Settings.save_data` it is saved as
+  `error_budget.png`, `.pdf`, and `.svg`.
 - `CB` uses the mid-circuit measurement (MCM) outcomes when benchmarking a
   cycle that contains MCMs, if the backend reports per-shot results for
   every circuit (`circuit.per_shot_results`, e.g. with
