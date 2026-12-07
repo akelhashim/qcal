@@ -148,6 +148,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   results, PTMs, and summary are saved before the report is written.
 - `QuantumInstrumentGST` works with pyGSTi 0.10, whose POVM effects are
   no longer arrays (constructing it raised an `AttributeError`).
+- `CustomErrorModel.from_PTM` simulated the complex conjugate of the
+  given channel, so every coherent (unitary) part of a PTM rotated in
+  the wrong direction (e.g. the PTM of `exp(-i theta X)` was simulated
+  as `exp(+i theta X)`). Pauli and other real-valued (e.g. depolarizing,
+  amplitude-damping) channels were unaffected. Simulations with coherent
+  errors from `from_PTM` now give different results.
 
 ### Security
 
