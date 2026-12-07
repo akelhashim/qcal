@@ -15,6 +15,11 @@ logger = logging.getLogger(__name__)
 def nominal(x: float | ufloat) -> float:
     """Nominal value of a float or ufloat.
 
+    Example:
+        >>> from uncertainties import ufloat
+        >>> nominal(ufloat(0.5, 0.1)), nominal(0.25)
+        (0.5, 0.25)
+
     Args:
         x (float | ufloat): value.
 

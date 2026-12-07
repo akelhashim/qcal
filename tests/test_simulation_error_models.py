@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import quax
+import scipy.linalg
 
 import qcal as qc
 from qcal.simulation.error_models import (
@@ -488,6 +489,63 @@ class TestCustomErrorModelFromPTM:
     def test_qutrit_gate_raises_value_error(self):
         with pytest.raises(ValueError, match='power-of-2'):
             CustomErrorModel.from_PTM({qc.H3(0): np.eye(9)})
+
+    @staticmethod
+    def _ptm(U):
+        """PTM R_ij = Tr(P_i U P_j U^dag) / d of a unitary."""
+        paulis = [
+            np.eye(2), np.array([[0, 1], [1, 0]]),
+            np.array([[0, -1j], [1j, 0]]), np.diag([1, -1]),
+        ]
+        n = int(np.log2(U.shape[0]))
+        basis = paulis
+        for _ in range(n - 1):
+            basis = [np.kron(a, b) for a in basis for b in paulis]
+        return np.array([
+            [np.trace(Pi @ U @ Pj @ U.conj().T).real / U.shape[0]
+             for Pj in basis]
+            for Pi in basis
+        ])
+
+    def test_coherent_ptm_rotates_in_the_right_direction(self):
+        # An X90 followed by an "error" PTM of exp(-i pi/4 X) (another
+        # X90) is an X180. The complex-conjugate channel, exp(+i pi/4 X),
+        # would undo the X90 instead.
+        U = scipy.linalg.expm(-1j * np.pi / 4 * np.array([[0, 1], [1, 0]]))
+        noise = CustomErrorModel.from_PTM({qc.X90(0): self._ptm(U)})
+        circuit = qc.Circuit([qc.Cycle({qc.X90(0)})])
+        circuit.measure()
+        DensityMatrixSimulator(error_model=noise).run(circuit)
+        assert dict(circuit.results.dict) == pytest.approx({'1': 1.0})
+
+    def test_coherent_ptm_matches_the_unitary_channel(self):
+        rng = np.random.default_rng(0)
+        A = rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4))
+        U = scipy.linalg.expm(-0.1j * (A + A.conj().T))
+        psi = rng.normal(size=4) + 1j * rng.normal(size=4)
+        psi /= np.linalg.norm(psi)
+        rho = quax.DensityMatrix.from_matrix(
+            jnp.array(np.outer(psi, psi.conj())), (2, 2)
+        )
+        sim = DensityMatrixSimulator()
+        channel = CustomErrorModel.from_PTM(
+            {qc.CZ((0, 1)): self._ptm(U)}
+        ).channel_for_gate(qc.CZ((0, 1)))
+        out = sim._apply_channel(channel, rho, (0, 1))
+        np.testing.assert_allclose(
+            np.asarray(out.matrix),
+            U @ np.outer(psi, psi.conj()) @ U.conj().T,
+            atol=1e-5,
+        )
+
+    def test_first_pauli_acts_on_the_first_gate_qubit(self):
+        # Error PTM of X (x) I after CZ(0, 1) on |00> flips qubit 0 only.
+        U = np.kron(np.array([[0, 1], [1, 0]]), np.eye(2))
+        noise = CustomErrorModel.from_PTM({qc.CZ((0, 1)): self._ptm(U)})
+        circuit = qc.Circuit([qc.Cycle({qc.CZ((0, 1))})])
+        circuit.measure()
+        DensityMatrixSimulator(error_model=noise).run(circuit)
+        assert dict(circuit.results.dict) == pytest.approx({'10': 1.0})
 
 
 class TestCustomErrorModelFromPNR:

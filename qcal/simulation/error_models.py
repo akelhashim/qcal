@@ -1465,7 +1465,12 @@ def _pauli_basis_unitary(d: int) -> np.ndarray:
     """Build the d²×d² unitary whose columns are vec(P_k / sqrt(d)).
 
     P_k are the n-qubit Pauli operators (tensor products of {I, X, Y, Z})
-    in lexicographic order.  Requires d = 2^n.
+    in lexicographic order.  Requires d = 2^n. ``vec`` stacks columns
+    (``flatten(order='F')``), matching quax's superoperators, which act
+    as ``S = Σ_i conj(K_i) ⊗ K_i`` (see ``_to_superop_matrix``).
+    Row-stacking instead would give ``vec(P_k^T) = vec(conj(P_k))`` and
+    hence the complex-conjugate channel, reversing every coherent
+    rotation.
 
     Args:
         d (int): Hilbert-space dimension; must be a power of 2.
@@ -1488,7 +1493,7 @@ def _pauli_basis_unitary(d: int) -> np.ndarray:
         op = _PAULIS_1Q[combo[0]]
         for idx in combo[1:]:
             op = np.kron(op, _PAULIS_1Q[idx])
-        U[:, k] = op.flatten(order='C') / np.sqrt(d)
+        U[:, k] = op.flatten(order='F') / np.sqrt(d)
     return U
 
 
@@ -1505,7 +1510,7 @@ def _ptm_to_superop(
     This matches the convention used by Qiskit and most process-
     tomography tools.
 
-    Internally the PTM is converted to the row-stacking (Liouville)
+    Internally the PTM is converted to the column-stacking (Liouville)
     superoperator via ``L = U @ R @ U†``, where the columns of ``U``
     are ``vec(P_k / sqrt(d))``.
 
