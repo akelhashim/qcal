@@ -10,6 +10,7 @@ Relevant code repos:
 import logging
 from collections.abc import Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from enum import StrEnum
 from functools import cache, cached_property, partial
 from itertools import combinations
 from typing import Any, Callable, Dict, List, Tuple
@@ -82,6 +83,7 @@ from qcal.utils import (
 
 logger = logging.getLogger(__name__)
 
+
 # Gate metric for each mode and gate: a float, or a ufloat if the mode has
 # error bars.
 GateMetrics = Dict[str, Dict[str, float | UFloat]]
@@ -132,7 +134,6 @@ _BUDGET_TYPE_NAMES = {
 # Columns of the error budget: the two ways of totaling the errors.
 _BUDGET_METRICS = ('generator_infidelity', 'total_error')
 _BUDGET_BAR_WIDTH = 0.6
-_ERROR_BAR_METHODS = ('hessian', 'bootstrap', 'parametric bootstrap')
 # Columns of the GST summary table.
 _SUMMARY_METRICS = (*_GATE_METRICS, 'unitarity')
 # Column labels of the displayed GST summary table.
@@ -156,6 +157,80 @@ _ONE_SIGMA_CONFIDENCE_LEVEL = 100 * (2 * norm.cdf(1) - 1)
 _REPORT_CONFIDENCE_LEVEL = 95.0
 
 
+class GSTMode(StrEnum):
+    """Common GST modes: how the estimated model is parameterized.
+
+    Each mode is fit separately, and the results (e.g. ``GST.models``) are
+    keyed by mode. Every mode but 'Target' is the name of a pyGSTi model
+    parameterization, so GST also accepts any other parameterization that
+    pyGSTi supports, as a string. Members are strings, so they compare
+    equal to their values, e.g. ``gst.models[GSTMode.CPTPLND]`` and
+    ``gst.models['CPTPLND']`` are the same model.
+
+    Example:
+        >>> GSTMode.CPTPLND == 'CPTPLND'
+        True
+        >>> f'{GSTMode.H_S}'
+        'H+S'
+        >>> GSTMode('full TP')
+        <GSTMode.FULL_TP: 'full TP'>
+
+    Attributes:
+        TARGET (str): the target (ideal) model, not fit to the data.
+        FULL (str): fully unconstrained.
+        TP (str): trace-preserving.
+        FULL_TP (str): trace-preserving (same as 'TP').
+        CPTP (str): completely positive and trace-preserving, as the
+            exponential of a Lindbladian error generator.
+        CPTPLND (str): CPTP, in pyGSTi's 'CPTPLND' Lindbladian
+            parameterization.
+        GLND (str): a general (not necessarily CP) Lindbladian error
+            generator.
+        H_S (str): Hamiltonian and stochastic Pauli errors only (CPTP).
+        S (str): stochastic Pauli errors only (CPTP).
+        H (str): Hamiltonian errors only (unitary).
+        STATIC (str): no free parameters, so the target model is only
+            tested against the data.
+    """
+
+    TARGET = 'Target'
+    FULL = 'full'
+    TP = 'TP'
+    FULL_TP = 'full TP'
+    CPTP = 'CPTP'
+    CPTPLND = 'CPTPLND'
+    GLND = 'GLND'
+    H_S = 'H+S'
+    S = 'S'
+    H = 'H'
+    STATIC = 'static'
+
+
+class ErrorBarMethod(StrEnum):
+    """How GST computes error bars (see ``GST``).
+
+    Members are strings, so they compare equal to their values.
+
+    Example:
+        >>> ErrorBarMethod.HESSIAN == 'hessian'
+        True
+        >>> ErrorBarMethod('parametric bootstrap')
+        <ErrorBarMethod.PARAMETRIC_BOOTSTRAP: 'parametric bootstrap'>
+
+    Attributes:
+        HESSIAN (str): linear propagation of the Hessian-based confidence
+            region of the likelihood around each estimate (cheap).
+        BOOTSTRAP (str): non-parametric bootstrap: refit GST to resampled
+            measured counts.
+        PARAMETRIC_BOOTSTRAP (str): parametric bootstrap: refit each mode
+            to counts simulated from its own estimate.
+    """
+
+    HESSIAN = 'hessian'
+    BOOTSTRAP = 'bootstrap'
+    PARAMETRIC_BOOTSTRAP = 'parametric bootstrap'
+
+
 def GST(
     qpu:              QPU,
     config:           Config,
@@ -166,9 +241,11 @@ def GST(
     meas_fiducials:   Sequence[Circuit] | None = None,
     germs:            Sequence[Circuit] | None = None,
     circuit_depths:   Sequence[int] = (1, 2, 4, 8, 16, 32, 64, 128, 256),
-    modes:            Tuple[str] = ('full TP','CPTPLND','Target','H+S','S'),
+    modes:            Sequence[GSTMode | str] = (
+        'full TP', 'CPTPLND', 'Target', 'H+S', 'S'
+    ),
     fpr:              bool = False,
-    error_bar_method: str | None = None,
+    error_bar_method: ErrorBarMethod | str | None = None,
     n_bootstrap:      int = 30,
     **kwargs
 ) -> Callable:
@@ -213,24 +290,20 @@ def GST(
         circuit_depths (Sequence[int], optional): a list of positive
             integers specifying the circuit depths. Defaults to
             ``[1, 2, 4, 8, 16, 32, 64, 128, 256]``.
-        modes (Tuple[str], optional): a tuple of strings specifying
-            the modes to be used in the GST protocol. Defaults to
-            ``('full TP', 'CPTPLND', 'Target', 'H+S', 'S')``. These
-            correspond to different types of
-            parameterizations/constraints to apply to the estimated
-            model. Allowed values are:
-            - 'full': full (completely unconstrained)
-            - 'TP': TP-constrained
-            - 'CPTPLND': Lindbladian CPTP-constrained
-            - 'H+S': Only Hamiltonian + Stochastic errors (CPTP)
-            - 'S': Only Stochastic errors allowed (CPTP)
-            - 'Target': use the target (ideal) gates as the estimate
-            - <model>: any key in the models_to_test argument
+        modes (Sequence[GSTMode | str], optional): the modes to fit,
+            i.e. the parameterizations/constraints of the estimated
+            model. Each is a ``GSTMode`` (e.g. ``GSTMode.CPTPLND``), its
+            string value (e.g. 'CPTPLND'), or the name of any other
+            pyGSTi model parameterization. 'Target' uses the target
+            (ideal) gates as the estimate. Bad or repeated modes raise a
+            ValueError on construction. Defaults to
+            ``('full TP', 'CPTPLND', 'Target', 'H+S', 'S')``.
         fpr (bool, optional): whether to use Fiducial Pair Reduction
             (FPR). Defaults to False.
-        error_bar_method (str | None, optional): how to compute error
-            bars: 'hessian', 'bootstrap', 'parametric bootstrap', or
-            None for no error bars. Defaults to None.
+        error_bar_method (ErrorBarMethod | str | None, optional): how to
+            compute error bars: an ``ErrorBarMethod`` or its value
+            ('hessian', 'bootstrap', 'parametric bootstrap'), or None
+            for no error bars. Defaults to None.
         n_bootstrap (int, optional): number of bootstrap samples. Only
             used by the bootstrap methods. Defaults to 30.
 
@@ -254,25 +327,25 @@ def GST(
             circuit_depths:   Sequence[int] = (
                 1, 2, 4, 8, 16, 32, 64, 128, 256
             ),
-            modes:            Tuple[str] = (
+            modes:            Sequence[GSTMode | str] = (
                 'full TP', 'CPTPLND', 'Target', 'H+S', 'S'
             ),
             fpr:              bool = False,
-            error_bar_method: str | None = None,
+            error_bar_method: ErrorBarMethod | str | None = None,
             n_bootstrap:      int = 30,
             **kwargs
         ) -> None:
             logger.info(f" pyGSTi version: {pygsti.__version__}\n")
 
+            error_bar_method = _error_bar_method(error_bar_method)
+            modes = _gst_modes(modes, target_model)
             if (
-                error_bar_method is not None
-                and error_bar_method not in _ERROR_BAR_METHODS
-            ):
-                raise ValueError(
-                    f"error_bar_method must be one of {_ERROR_BAR_METHODS} "
-                    f"or None. Got: {error_bar_method!r}"
+                error_bar_method in (
+                    ErrorBarMethod.BOOTSTRAP,
+                    ErrorBarMethod.PARAMETRIC_BOOTSTRAP,
                 )
-            if 'bootstrap' in (error_bar_method or '') and n_bootstrap < 2:
+                and n_bootstrap < 2
+            ):
                 raise ValueError(
                     f"n_bootstrap must be at least 2. Got: {n_bootstrap}"
                 )
@@ -430,12 +503,12 @@ def GST(
             return self._metric_by_mode('entanglement_infidelity')
 
         @property
-        def error_bar_method(self) -> str | None:
+        def error_bar_method(self) -> ErrorBarMethod | None:
             """Method used to compute the error bars.
 
             Returns:
-                str | None: 'hessian', 'bootstrap', 'parametric bootstrap',
-                    or None.
+                ErrorBarMethod | None: the method (equal to its string,
+                    e.g. 'hessian'), or None for no error bars.
             """
             return self._error_bar_method
 
@@ -653,11 +726,11 @@ def GST(
             }
 
         @property
-        def modes(self) -> Tuple[str]:
+        def modes(self) -> Tuple[str, ...]:
             """GST model types.
 
             Returns:
-                Tuple[str]: GST modes.
+                Tuple[str, ...]: GST modes, as plain strings.
             """
             return self._modes
 
@@ -1587,10 +1660,12 @@ def SimultaneousGST(
     meas_fiducials:   Dict[int | Tuple[int], Sequence[Circuit]] | None = None,
     germs:            Dict[int | Tuple[int], Sequence[Circuit]] | None = None,
     circuit_depths:   Sequence[int] = (1, 2, 4, 8, 16, 32, 64, 128, 256),
-    modes:            Tuple[str] = ('full TP','CPTPLND','Target','H+S','S'),
+    modes:            Sequence[GSTMode | str] = (
+        'full TP', 'CPTPLND', 'Target', 'H+S', 'S'
+    ),
     fpr:              bool = False,
     gst_factory:      Callable | None = None,
-    error_bar_method: str | None = None,
+    error_bar_method: ErrorBarMethod | str | None = None,
     n_bootstrap:      int = 30,
     **kwargs
 ) -> Callable:
@@ -1621,28 +1696,22 @@ def SimultaneousGST(
         circuit_depths (Sequence[int], optional): a list of positive
             integers specifying the circuit depths. Defaults to
             ``[1, 2, 4, 8, 16, 32, 64, 128, 256]``.
-        modes (Tuple[str], optional): a tuple of strings specifying
-            the modes to be used in the GST protocol. Defaults to
-            ``('full TP', 'CPTPLND', 'Target', 'H+S', 'S')``. These
-            correspond to different types of
-            parameterizations/constraints to apply to the estimated
-            model. Allowed values are:
-            - 'full': full (completely unconstrained)
-            - 'TP': TP-constrained
-            - 'CPTPLND': Lindbladian CPTP-constrained
-            - 'H+S': Only Hamiltonian + Stochastic errors (CPTP)
-            - 'S': Only Stochastic errors allowed (CPTP)
-            - 'Target': use the target (ideal) gates as the estimate
-            - <model>: any key in the models_to_test argument
+        modes (Sequence[GSTMode | str], optional): the modes to fit,
+            i.e. the parameterizations/constraints of the estimated
+            model. Each is a ``GSTMode`` (e.g. ``GSTMode.CPTPLND``), its
+            string value (e.g. 'CPTPLND'), or the name of any other
+            pyGSTi model parameterization. 'Target' uses the target
+            (ideal) gates as the estimate. Bad or repeated modes raise a
+            ValueError on construction. Defaults to
+            ``('full TP', 'CPTPLND', 'Target', 'H+S', 'S')``.
         fpr (bool, optional): whether to use Fiducial Pair Reduction
             (FPR). Defaults to False.
         gst_factory (Callable | None, optional): factory used to create
             the GST object for each qubit label. Defaults to None
             (``GST``).
-        error_bar_method (str | None, optional): how to compute error
-            bars for each qubit label: 'hessian', 'bootstrap',
-            'parametric bootstrap', or None. See ``GST``. Defaults to
-            None.
+        error_bar_method (ErrorBarMethod | str | None, optional): how to
+            compute error bars for each qubit label. See ``GST``.
+            Defaults to None.
         n_bootstrap (int, optional): number of bootstrap samples. Only
             used by the bootstrap methods. Defaults to 30.
 
@@ -1676,12 +1745,12 @@ def SimultaneousGST(
             circuit_depths:   Sequence[int] = (
                 1, 2, 4, 8, 16, 32, 64, 128, 256
             ),
-            modes:            Tuple[str] = (
+            modes:            Sequence[GSTMode | str] = (
                 'full TP', 'CPTPLND', 'Target', 'H+S', 'S'
             ),
             fpr:              bool = False,
             gst_factory:      Callable | None = None,
-            error_bar_method: str | None = None,
+            error_bar_method: ErrorBarMethod | str | None = None,
             n_bootstrap:      int = 30,
             **kwargs
         ) -> None:
@@ -1707,7 +1776,8 @@ def SimultaneousGST(
                 else dict.fromkeys(qubit_labels)
             )
             self._circuit_depths = circuit_depths
-            self._modes = modes
+            # Each GST checks the modes against its own target model.
+            self._modes = _gst_modes(modes)
             self._fpr = fpr
 
             _factory = gst_factory or GST
@@ -1850,7 +1920,7 @@ def SimultaneousGST(
             return self._gst_property_by_qubit_label('models')
 
         @property
-        def modes(self) -> Tuple[str]:
+        def modes(self) -> Tuple[str, ...]:
             return self._modes
 
         @property
@@ -2067,7 +2137,9 @@ def SingleQubitGST(
         Sequence[Circuit] | Dict[int, Sequence[Circuit]] | None
     ) = None,
     circuit_depths: Sequence[int] = (1, 2, 4, 8, 16, 32, 64, 128, 256),
-    modes:          Tuple[str] = ('full TP','CPTPLND','Target','H+S','S'),
+    modes:          Sequence[GSTMode | str] = (
+        'full TP', 'CPTPLND', 'Target', 'H+S', 'S'
+    ),
     fpr:            bool = False,
     **kwargs
 ) -> Callable:
@@ -2100,19 +2172,14 @@ def SingleQubitGST(
         circuit_depths (Sequence[int], optional): a list of positive
             integers specifying the circuit depths. Defaults to
             ``[1, 2, 4, 8, 16, 32, 64, 128, 256]``.
-        modes (Tuple[str], optional): a tuple of strings specifying
-            the modes to be used in the GST protocol. Defaults to
-            ``('full TP', 'CPTPLND', 'Target', 'H+S', 'S')``. These
-            correspond to different types of
-            parameterizations/constraints to apply to the estimated
-            model. Allowed values are:
-            - 'full': full (completely unconstrained)
-            - 'TP': TP-constrained
-            - 'CPTPLND': Lindbladian CPTP-constrained
-            - 'H+S': Only Hamiltonian + Stochastic errors (CPTP)
-            - 'S': Only Stochastic errors allowed (CPTP)
-            - 'Target': use the target (ideal) gates as the estimate
-            - <model>: any key in the models_to_test argument
+        modes (Sequence[GSTMode | str], optional): the modes to fit,
+            i.e. the parameterizations/constraints of the estimated
+            model. Each is a ``GSTMode`` (e.g. ``GSTMode.CPTPLND``), its
+            string value (e.g. 'CPTPLND'), or the name of any other
+            pyGSTi model parameterization. 'Target' uses the target
+            (ideal) gates as the estimate. Bad or repeated modes raise a
+            ValueError on construction. Defaults to
+            ``('full TP', 'CPTPLND', 'Target', 'H+S', 'S')``.
         fpr (bool, optional): whether to use Fiducial Pair Reduction
             (FPR). Defaults to False.
 
@@ -2173,7 +2240,7 @@ def SingleQubitGST(
                 Sequence[Circuit] | Dict[int, Sequence[Circuit]] | None
             ) = None,
             circuit_depths: Sequence[int] = (1, 2, 4, 8, 16, 32, 64, 128, 256),
-            modes:          Tuple[str] = (
+            modes:          Sequence[GSTMode | str] = (
                 'full TP', 'CPTPLND', 'Target', 'H+S', 'S'
             ),
             fpr:            bool = False,
@@ -2448,7 +2515,9 @@ def TwoQubitGST(
         Sequence[Circuit] | Dict[Tuple[int], Sequence[Circuit]] | None
     ) = None,
     circuit_depths: Sequence[int] = (1, 2, 4, 8, 16, 32, 64, 128),
-    modes:          Tuple[str] = ('full TP','CPTPLND','Target','H+S','S'),
+    modes:          Sequence[GSTMode | str] = (
+        'full TP', 'CPTPLND', 'Target', 'H+S', 'S'
+    ),
     fpr:            bool = False,
     **kwargs
 ) -> Callable:
@@ -2485,19 +2554,14 @@ def TwoQubitGST(
         circuit_depths (Sequence[int], optional): a list of positive
             integers specifying the circuit depths. Defaults to
             ``[1, 2, 4, 8, 16, 32, 64, 128]``.
-        modes (Tuple[str], optional): a tuple of strings specifying
-            the modes to be used in the GST protocol. Defaults to
-            ``('full TP', 'CPTPLND', 'Target', 'H+S', 'S')``. These
-            correspond to different types of
-            parameterizations/constraints to apply to the estimated
-            model. Allowed values are:
-            - 'full': full (completely unconstrained)
-            - 'TP': TP-constrained
-            - 'CPTPLND': Lindbladian CPTP-constrained
-            - 'H+S': Only Hamiltonian + Stochastic errors (CPTP)
-            - 'S': Only Stochastic errors allowed (CPTP)
-            - 'Target': use the target (ideal) gates as the estimate
-            - <model>: any key in the models_to_test argument
+        modes (Sequence[GSTMode | str], optional): the modes to fit,
+            i.e. the parameterizations/constraints of the estimated
+            model. Each is a ``GSTMode`` (e.g. ``GSTMode.CPTPLND``), its
+            string value (e.g. 'CPTPLND'), or the name of any other
+            pyGSTi model parameterization. 'Target' uses the target
+            (ideal) gates as the estimate. Bad or repeated modes raise a
+            ValueError on construction. Defaults to
+            ``('full TP', 'CPTPLND', 'Target', 'H+S', 'S')``.
         fpr (bool, optional): whether to use Fiducial Pair Reduction
             (FPR). Defaults to False.
 
@@ -2568,7 +2632,7 @@ def TwoQubitGST(
                 | None
             ) = None,
             circuit_depths: Sequence[int] = (1, 2, 4, 8, 16, 32, 64, 128, 256),
-            modes:          Tuple[str] = (
+            modes:          Sequence[GSTMode | str] = (
                 'full TP', 'CPTPLND', 'Target', 'H+S', 'S'
             ),
             fpr:            bool = False,
@@ -2739,7 +2803,7 @@ def QuantumInstrumentGST(
         Sequence[Circuit] | Dict[int, Sequence[Circuit]] | None
     ) = None,
     circuit_depths: Sequence[int] = (1,),
-    modes:          Tuple[str] = ('Target', 'full TP'),
+    modes:          Sequence[GSTMode | str] = ('Target', 'full TP'),
     **kwargs
 ) -> Callable:
     """Quantum Instrument Gate Set Tomography.
@@ -2771,8 +2835,8 @@ def QuantumInstrumentGST(
         circuit_depths (Sequence[int], optional): a list of positive
             integers specifying the circuit depths. Defaults to
             ``[1]``.
-        modes (Tuple[str], optional): a tuple of strings specifying
-            the modes to be used in the GST protocol. Defaults to
+        modes (Sequence[GSTMode | str], optional): the modes to fit
+            (see ``GST``). Defaults to
             ``('Target', 'full TP')``. Only 'Target' and 'full TP'
             are currently supported for Quantum Instrument GST.
     """
@@ -2829,7 +2893,7 @@ def QuantumInstrumentGST(
                 Sequence[Circuit] | Dict[int, Sequence[Circuit]] | None
             ) = None,
             circuit_depths: Sequence[int] = (1,),
-            modes:          Tuple[str] = ('Target', 'full TP'),
+            modes:          Sequence[GSTMode | str] = ('Target', 'full TP'),
             **kwargs
         ) -> None:
             if len(circuit_depths) > 1 or circuit_depths[0] != 1:
@@ -3128,6 +3192,93 @@ def _format_metric(value: float | UFloat) -> str:
     if np.isnan(value):
         return '—'
     return f'{value:.4g}'
+
+
+def _error_bar_method(
+    method: ErrorBarMethod | str | None
+) -> ErrorBarMethod | None:
+    """Check an error bar method and convert it to an ``ErrorBarMethod``.
+
+    Example:
+        >>> _error_bar_method('hessian')
+        <ErrorBarMethod.HESSIAN: 'hessian'>
+        >>> _error_bar_method(None) is None
+        True
+
+    Args:
+        method (ErrorBarMethod | str | None): error bar method, or None.
+
+    Returns:
+        ErrorBarMethod | None: the method, or None.
+
+    Raises:
+        ValueError: if ``method`` is not an ``ErrorBarMethod`` value.
+    """
+    if method is None:
+        return None
+    try:
+        return ErrorBarMethod(method)
+    except ValueError:
+        raise ValueError(
+            "error_bar_method must be one of "
+            f"{[str(m) for m in ErrorBarMethod]} or None. Got: {method!r}"
+        ) from None
+
+
+def _gst_modes(
+    modes: GSTMode | str | Iterable[GSTMode | str],
+    target_model: ExplicitOpModel | None = None,
+) -> Tuple[str, ...]:
+    """Check GST modes and convert them to a tuple of plain strings.
+
+    A single mode is accepted in place of a sequence. Every mode but
+    'Target' must be a pyGSTi model parameterization (see ``GSTMode``),
+    which is checked by parameterizing a copy of ``target_model`` with it,
+    so that a bad mode fails here rather than in the middle of the GST
+    fit. Without a target model, only duplicates are checked.
+
+    Example:
+        >>> from pygsti.modelpacks import smq1Q_XYI
+        >>> target = smq1Q_XYI.target_model()
+        >>> _gst_modes([GSTMode.TARGET, 'CPTPLND'], target)
+        ('Target', 'CPTPLND')
+        >>> _gst_modes(GSTMode.H_S, target)
+        ('H+S',)
+        >>> _gst_modes(['CPTPLD'], target)  # doctest: +ELLIPSIS
+        Traceback (most recent call last):
+        ...
+        ValueError: 'CPTPLD' is not a GST mode. ...
+
+    Args:
+        modes (GSTMode | str | Iterable[GSTMode | str]): GST mode(s).
+        target_model (ExplicitOpModel | None, optional): target model to
+            check the parameterizations against. Defaults to None.
+
+    Returns:
+        Tuple[str, ...]: the modes, as plain strings.
+
+    Raises:
+        ValueError: if a mode is repeated or is not a parameterization.
+    """
+    if isinstance(modes, str):  # Includes GSTMode members
+        modes = (modes,)
+    modes = tuple(str(mode) for mode in modes)
+    if len(set(modes)) != len(modes):
+        raise ValueError(f"GST modes must be unique. Got: {modes}")
+    if target_model is None:
+        return modes
+    for mode in modes:
+        if mode == GSTMode.TARGET:
+            continue
+        try:
+            target_model.copy().set_all_parameterizations(mode)
+        except ValueError as error:
+            raise ValueError(
+                f"{mode!r} is not a GST mode. Use 'Target' or a pyGSTi "
+                f"model parameterization, e.g. one of "
+                f"{[str(m) for m in GSTMode]}. pyGSTi: {error}"
+            ) from None
+    return modes
 
 
 def _with_errors(values: Any, errors: Any) -> Any:

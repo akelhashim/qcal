@@ -56,6 +56,8 @@ import qcal.settings as settings
 from qcal.backend.emulator import Emulator
 from qcal.characterization.tomography.gst import (
     GST,
+    ErrorBarMethod,
+    GSTMode,
     QuantumInstrumentGST,
     SingleQubitGST,
     TwoQubitGST,
@@ -131,6 +133,56 @@ class TestGSTConstruction:
         assert gst.germs == smq1Q_XYI.germs([0])
         assert gst.prep_fiducials == smq1Q_XYI.prep_fiducials([0])
         assert gst.meas_fiducials == smq1Q_XYI.meas_fiducials([0])
+
+
+class TestGSTModes:
+
+    def test_enum_modes_are_stored_as_strings(self, config):
+        gst = single_qubit_gst(
+            config, modes=[GSTMode.TARGET, GSTMode.CPTPLND, 'H+S']
+        )
+        assert gst.modes == ('Target', 'CPTPLND', 'H+S')
+        assert all(type(mode) is str for mode in gst.modes)
+
+    def test_a_single_mode_is_accepted(self, config):
+        assert single_qubit_gst(config, modes=GSTMode.H_S).modes == ('H+S',)
+        assert single_qubit_gst(config, modes='full TP').modes == (
+            'full TP',
+        )
+
+    def test_other_pygsti_parameterizations_are_accepted(self, config):
+        assert single_qubit_gst(config, modes=['GLND', 'H']).modes == (
+            'GLND', 'H'
+        )
+
+    @pytest.mark.parametrize('mode', list(GSTMode))
+    def test_every_member_is_a_pygsti_mode(self, config, mode):
+        single_qubit_gst(config, modes=[mode])
+
+    def test_unknown_mode_raises(self, config):
+        with pytest.raises(ValueError, match="'CPTPLD' is not a GST mode"):
+            single_qubit_gst(config, modes=['Target', 'CPTPLD'])
+
+    def test_repeated_mode_raises(self, config):
+        with pytest.raises(ValueError, match='unique'):
+            single_qubit_gst(config, modes=[GSTMode.CPTPLND, 'CPTPLND'])
+
+    def test_unknown_mode_raises_for_each_simultaneous_gst(self, config):
+        with pytest.raises(ValueError, match='not a GST mode'):
+            SingleQubitGST(
+                qpu=Emulator, config=config, qubits=[0, 1],
+                modes=['CPTPLD'],
+            )
+
+    def test_models_are_keyed_by_mode_and_member(self, config):
+        gst = single_qubit_gst(config, modes=[GSTMode.TARGET])
+        gst.generate_circuits()
+        gst._dataset = pygsti.data.simulate_data(
+            gst.target_model, gst.edesign.all_circuits_needing_data, 100,
+            seed=1,
+        )
+        gst.analyze()
+        assert gst.models[GSTMode.TARGET] is gst.models['Target']
 
 
 class TestGSTGenerateCircuits:
@@ -319,6 +371,21 @@ class TestGSTErrorBarConstruction:
 
     def test_hessian_ignores_n_bootstrap(self, config):
         single_qubit_gst(config, error_bar_method='hessian', n_bootstrap=1)
+
+    @pytest.mark.parametrize(
+        'method', [ErrorBarMethod.HESSIAN, 'hessian']
+    )
+    def test_enum_and_string_methods_are_equivalent(self, config, method):
+        gst = single_qubit_gst(config, error_bar_method=method)
+        assert gst.error_bar_method is ErrorBarMethod.HESSIAN
+        assert gst.error_bar_method == 'hessian'
+
+    def test_too_few_bootstrap_samples_raises_for_enum(self, config):
+        with pytest.raises(ValueError, match='n_bootstrap'):
+            single_qubit_gst(
+                config, error_bar_method=ErrorBarMethod.BOOTSTRAP,
+                n_bootstrap=1,
+            )
 
     def test_options_reach_each_simultaneous_gst(self, config):
         gst = SingleQubitGST(

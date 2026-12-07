@@ -86,10 +86,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `GST.plot_error_budget()` plots the budget as in Fig. 3a of the paper:
   for each fitted mode, one bar per gate stacked from the stochastic,
   Hamiltonian, and C+A contributions of each support up to its total error,
-  with a marker at its generator infidelity (and 1-sigma error bars, if
-  computed). `GST.plot()` now shows it between the summary table and the
-  PTMs, and with `Settings.save_data` it is saved as
-  `error_budget.png`, `.pdf`, and `.svg`.
+  with a thick solid line at its total error and a thick dashed line at
+  its generator infidelity (with 1-sigma error bars, also shown in the
+  interactive plot's hover text, if computed). `GST.plot()` now shows it
+  between the summary table and the PTMs, and with `Settings.save_data`
+  it is saved as `error_budget.png`, `.pdf`, and `.svg`.
+- `GSTMode` and `ErrorBarMethod` (in
+  `qcal.characterization.tomography.gst`): string enums for the `modes`
+  and `error_bar_method` arguments of `GST`, `SimultaneousGST`,
+  `SingleQubitGST`, `TwoQubitGST`, and `QuantumInstrumentGST` (only
+  `modes`), e.g. `modes=[GSTMode.TARGET, GSTMode.CPTPLND]` and
+  `error_bar_method=ErrorBarMethod.HESSIAN`. Plain strings still work,
+  and members compare equal to their strings, so results can be indexed
+  either way (`gst.models[GSTMode.CPTPLND]` is `gst.models['CPTPLND']`).
+  `modes` also accepts a single mode, and any pyGSTi model
+  parameterization that is not a member (e.g. 'H+s').
 - `CB` uses the mid-circuit measurement (MCM) outcomes when benchmarking a
   cycle that contains MCMs, if the backend reports per-shot results for
   every circuit (`circuit.per_shot_results`, e.g. with
@@ -135,6 +146,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   assigned, so the reported values change.
 - qcal now requires pyGSTi >= 0.10.2 (previously >= 0.9.14.3). pyGSTi
   0.9.14.3 cannot write the GST HTML report with NumPy 2.4.
+- GST checks its `modes` on construction: an unknown or repeated mode
+  now raises a `ValueError` immediately, instead of failing in the
+  middle of `analyze()`. `GST.modes` always holds plain strings, and
+  `GST.error_bar_method` is an `ErrorBarMethod` (equal to the string it
+  was given, e.g. `'hessian'`).
 
 ### Deprecated
 
