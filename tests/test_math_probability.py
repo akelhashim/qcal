@@ -1,8 +1,49 @@
 """Unit tests for qcal.math.probability."""
+import numpy as np
 import pytest
 
-from qcal.math.probability import hellinger_fidelity, total_variation_distance
+from qcal.math.probability import (
+    hellinger_fidelity,
+    project_to_simplex,
+    total_variation_distance,
+)
 from qcal.results import Results
+
+
+class TestProjectToSimplex:
+
+    @pytest.fixture
+    @staticmethod
+    def rng():
+        return np.random.default_rng(0)
+
+    def test_valid_distribution_is_unchanged(self, rng):
+        p = rng.dirichlet(np.ones(16))
+        assert np.allclose(project_to_simplex(p), p)
+
+    def test_projection_is_a_distribution(self, rng):
+        q = project_to_simplex(rng.normal(0.05, 0.1, 16))
+        assert np.all(q >= 0)
+        assert q.sum() == pytest.approx(1)
+
+    def test_projection_is_the_closest_distribution(self, rng):
+        p = rng.normal(0.05, 0.1, 8)
+        q = project_to_simplex(p)
+        for other in rng.dirichlet(np.ones(8), 1000):
+            assert np.linalg.norm(p - q) <= np.linalg.norm(p - other)
+
+    def test_ties_are_preserved(self):
+        q = project_to_simplex([0.9, 0.06, 0.06, -0.02])
+        assert q[1] == q[2]
+        assert q[3] == 0
+
+    def test_all_negative_input(self):
+        assert np.allclose(project_to_simplex([-1.0, -3.0]), [1.0, 0.0])
+
+    @pytest.mark.parametrize('p', [[], [[0.5, 0.5]], 1.0])
+    def test_rejects_non_vectors(self, p):
+        with pytest.raises(ValueError, match='1D vector'):
+            project_to_simplex(p)
 
 
 class TestHellingerFidelity:

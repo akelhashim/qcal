@@ -120,6 +120,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   uncertainty). Use it to save tables of `ufloat`s to csv without losing
   precision. `qcal.math.utils.split_ufloat(x)` does the same for one
   value, returning `(value, error)`.
+- `qcal.math.probability.project_to_simplex(p)`: the probability
+  distribution closest to a real vector `p` in Euclidean distance,
+  e.g. to fix estimated distributions with small negative entries.
 
 ### Changed
 

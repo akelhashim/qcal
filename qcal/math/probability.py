@@ -6,6 +6,8 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Dict
 
+import numpy as np
+from numpy.typing import ArrayLike
 from uncertainties import ufloat
 from uncertainties.umath import sqrt as usqrt
 
@@ -78,6 +80,53 @@ def hellinger_fidelity(
     if not terms:
         return ufloat(0., 0.)
     return to_ufloat(sum(terms) ** 2)
+
+
+def project_to_simplex(p: ArrayLike) -> np.ndarray:
+    """Euclidean projection onto the probability simplex.
+
+    Finds the probability vector closest to p in Euclidean distance,
+    e.g. to turn an estimated distribution with small negative entries
+    (from statistical noise) into a valid one. The projection has the
+    form max(p - tau, 0), for the threshold tau that makes it sum to
+    one. Sorting p in decreasing order as u, tau is set by the largest
+    k such that u_k > (u_1 + ... + u_k - 1) / k::
+
+        p = [0.9, 0.12, -0.02]   (sums to 1, but has a negative entry)
+        k = 2: tau = (0.9 + 0.12 - 1) / 2 = 0.01
+        max(p - tau, 0) = [0.89, 0.11, 0]
+
+    Entries that are equal in p stay equal, and a valid distribution
+    is returned unchanged. See Wang & Carreira-Perpinan,
+    arXiv:1309.1541.
+
+    Example:
+        >>> project_to_simplex([0.9, 0.12, -0.02]).round(4)
+        array([0.89, 0.11, 0.  ])
+        >>> project_to_simplex([0.5, 0.3, 0.2]).round(4)
+        array([0.5, 0.3, 0.2])
+        >>> project_to_simplex([2.0, 0.0]).round(4)
+        array([1., 0.])
+
+    Args:
+        p (ArrayLike): non-empty 1D real vector.
+
+    Returns:
+        np.ndarray: the closest non-negative vector that sums to one.
+
+    Raises:
+        ValueError: if p is not a non-empty 1D vector.
+    """
+    p = np.asarray(p, dtype=float)
+    if p.ndim != 1 or p.size == 0:
+        raise ValueError(
+            f'Expected a non-empty 1D vector; got shape {p.shape}.'
+        )
+    u = np.sort(p)[::-1]
+    shifted_sums = np.cumsum(u) - 1
+    ranks = np.arange(1, len(u) + 1)
+    k = ranks[u - shifted_sums / ranks > 0][-1]
+    return np.maximum(p - shifted_sums[k - 1] / k, 0)
 
 
 def total_variation_distance(
