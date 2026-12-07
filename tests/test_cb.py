@@ -36,6 +36,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pandas as pd
 import pytest
 from uncertainties import ufloat, unumpy
 
@@ -809,6 +810,29 @@ class TestCBWithReferenceCycle:
             'Reference Infidelity', 'Bare Infidelity',
         ]
         assert cb.subsystem_summary['Operation'][0] == 'X'
+
+    def test_summary_saved_as_csv(self, cb, monkeypatch, tmp_path):
+        monkeypatch.setattr(settings.Settings, 'save_data', True)
+        monkeypatch.setattr(
+            cb._data_manager, '_save_path', f'{tmp_path}/'
+        )
+        _quiet(cb._build_subsystem_summary)
+
+        # The csv has a value and an uncertainty column per infidelity.
+        csv = pd.read_csv(tmp_path / 'CB_summary.csv', index_col=0)
+        assert list(csv.columns) == [
+            'Subset', 'Operation',
+            'Dressed Infidelity', 'Dressed Infidelity Uncertainty',
+            'Reference Infidelity', 'Reference Infidelity Uncertainty',
+            'Bare Infidelity', 'Bare Infidelity Uncertainty',
+        ]
+        for name, e_F in [
+            ('Dressed Infidelity', cb.dressed_infidelity),
+            ('Reference Infidelity', cb.reference_infidelity),
+            ('Bare Infidelity', cb.process_infidelity),
+        ]:
+            assert csv[name][0] == pytest.approx(e_F.n)
+            assert csv[f'{name} Uncertainty'][0] == pytest.approx(e_F.s)
 
 
 class TestCBAnalyzeSubsystems:

@@ -48,6 +48,7 @@ from qcal.plotting.graphs import draw_qpu_heatmap
 from qcal.qpu.qpu import QPU
 from qcal.results import PerShotResults, Results
 from qcal.settings import Settings
+from qcal.utils import split_ufloat_columns
 
 logger = logging.getLogger(__name__)
 
@@ -1729,6 +1730,12 @@ def CB(
             include_ref_cycle) 'Reference Infidelity' and 'Bare
             Infidelity'. Stored in self._subsystem_summary and
             displayed via IPython.display.display.
+
+            If Settings.save_data is True, the table is also saved as
+            'CB_summary.csv', with each infidelity split into a value
+            column and an '<column> Uncertainty' column (as fractions,
+            not percentages), since the displayed table holds formatted
+            strings.
             """
             def format_infidelity(e_F) -> str:
                 if e_F is None or (
@@ -1738,27 +1745,44 @@ def CB(
                 val, err = round_to_order_error(e_F.n * 100, e_F.s * 100)
                 return f"{val}% ± {err}%"
 
-            rows = []
-            for s in self._subsystems:
-                row = {
+            columns = {
+                'Dressed Infidelity': (
+                    self._subsystem_infidelities['interleaved']
+                ),
+            }
+            if self._include_ref_cycle:
+                columns['Reference Infidelity'] = (
+                    self._subsystem_infidelities['reference']
+                )
+                columns['Bare Infidelity'] = (
+                    self._subsystem_bare_infidelities
+                )
+
+            # Infidelities as ufloats (or None if unavailable).
+            summary = pd.DataFrame([
+                {
                     'Subset': s,
                     'Operation': self._subsystem_gate_names[s],
-                    'Dressed Infidelity': format_infidelity(
-                        self._subsystem_infidelities['interleaved'].get(s)
-                    ),
+                    **{
+                        name: infidelities.get(s)
+                        for name, infidelities in columns.items()
+                    },
                 }
-                if self._include_ref_cycle:
-                    row['Reference Infidelity'] = format_infidelity(
-                        self._subsystem_infidelities['reference'].get(s)
-                    )
-                    row['Bare Infidelity'] = format_infidelity(
-                        self._subsystem_bare_infidelities.get(s)
-                    )
-                rows.append(row)
+                for s in self._subsystems
+            ])
 
-            self._subsystem_summary = pd.DataFrame(rows)
+            self._subsystem_summary = summary.copy()
+            for name in columns:
+                self._subsystem_summary[name] = (
+                    summary[name].map(format_infidelity)
+                )
             display(self._subsystem_summary)
             print("\n")
+
+            if Settings.save_data:
+                self._data_manager.save_to_csv(
+                    split_ufloat_columns(summary), 'CB_summary'
+                )
 
         def plot(self) -> None:
             """Plot per-Pauli decay curves and Pauli infidelities.

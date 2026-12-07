@@ -10,10 +10,12 @@ returning a sensible result.
 """
 import numpy as np
 import pytest
+from uncertainties import ufloat
 
 from qcal.math.utils import (
     round_sig_figures,
     round_to_order_error,
+    split_ufloat,
     wrap_phase,
 )
 
@@ -75,3 +77,18 @@ class TestWrapPhase:
 
     def test_boundary_pi_wraps_to_negative_pi(self):
         assert wrap_phase(np.pi) == pytest.approx(-np.pi)
+
+
+class TestSplitUfloat:
+
+    def test_ufloat(self):
+        assert split_ufloat(ufloat(0.5, 0.1)) == (0.5, 0.1)
+
+    def test_plain_float_has_nan_error(self):
+        value, error = split_ufloat(0.5)
+        assert value == 0.5
+        assert np.isnan(error)
+
+    @pytest.mark.parametrize('missing', [None, np.nan])
+    def test_missing_value(self, missing):
+        assert np.isnan(split_ufloat(missing)).all()

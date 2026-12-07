@@ -9,6 +9,9 @@ from collections.abc import Iterable
 from typing import Any, Callable, List
 
 import pandas as pd
+from uncertainties import UFloat
+
+from qcal.math.utils import split_ufloat
 
 logger = logging.getLogger(__name__)
 
@@ -116,3 +119,44 @@ def save_to_pickle(data: Any, filename: str) -> None:
         data.to_pickle(pkl_filename)
     with open(pkl_filename, 'wb') as handle:
         pickle.dump(data, handle, protocol=pickle.HIGHEST_PROTOCOL)
+
+
+def split_ufloat_columns(data: pd.DataFrame) -> pd.DataFrame:
+    """Split a table's ufloat columns into value and uncertainty columns.
+
+    Every column holding at least one ``ufloat`` is replaced by two
+    numeric columns: ``name`` with the nominal values and
+    ``'<name> Uncertainty'`` with the standard deviations (see
+    qcal.math.utils.split_ufloat). Other columns and the index are kept
+    unchanged. Use this before saving a table of ufloats to csv, which
+    would otherwise store them as rounded strings.
+
+    Example:
+        >>> from uncertainties import ufloat
+        >>> table = pd.DataFrame({
+        ...     'Gate': ['X90', 'CZ'],
+        ...     'Infidelity': [ufloat(0.001, 0.0002), None],
+        ... })
+        >>> split = split_ufloat_columns(table)
+        >>> split.columns.tolist()
+        ['Gate', 'Infidelity', 'Infidelity Uncertainty']
+        >>> split.to_numpy().tolist()
+        [['X90', 0.001, 0.0002], ['CZ', nan, nan]]
+
+    Args:
+        data (pd.DataFrame): table whose entries may be ufloats.
+
+    Returns:
+        pd.DataFrame: table with each ufloat column split in two.
+    """
+    columns = {}
+    for name, column in data.items():
+        if any(isinstance(v, UFloat) for v in column):
+            values, errors = zip(*column.map(split_ufloat), strict=True)
+            columns[name] = pd.Series(values, index=data.index)
+            columns[f'{name} Uncertainty'] = pd.Series(
+                errors, index=data.index
+            )
+        else:
+            columns[name] = column
+    return pd.DataFrame(columns, index=data.index)

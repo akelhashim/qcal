@@ -7,7 +7,7 @@ import logging
 from typing import Tuple
 
 import numpy as np
-from uncertainties import ufloat
+from uncertainties import UFloat, ufloat
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +88,33 @@ def round_to_order_error(
         np.format_float_scientific(err, precision=error_precision)
     )
     return val_rounded, err_rounded
+
+
+def split_ufloat(x: UFloat | float | None) -> tuple[float, float]:
+    """Split a ufloat into its value and error.
+
+    Example:
+        >>> from uncertainties import ufloat
+        >>> split_ufloat(ufloat(0.012, 0.001))
+        (0.012, 0.001)
+        >>> split_ufloat(0.02)
+        (0.02, nan)
+        >>> split_ufloat(None)
+        (nan, nan)
+
+    Args:
+        x (UFloat | float | None): value, with or without an
+            uncertainty; None if it is unavailable.
+
+    Returns:
+        tuple[float, float]: nominal value and standard deviation; NaN
+            where missing.
+    """
+    if x is None:
+        return np.nan, np.nan
+    if isinstance(x, UFloat):
+        return float(x.nominal_value), float(x.std_dev)
+    return float(x), np.nan
 
 
 def to_ufloat(x: float | ufloat) -> ufloat:

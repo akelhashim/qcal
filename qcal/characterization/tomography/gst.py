@@ -938,9 +938,14 @@ def GST(
                 save_to_pickle(
                     self.ptm, self._data_manager._save_path + 'PTMs'
                 )
-                # The csv splits the ufloats into value and error columns.
+                # The csv splits the ufloats into value and uncertainty
+                # columns.
                 self._data_manager.save_to_csv(
-                    _split_uncertainties(self.summary), 'summary'
+                    split_ufloat_columns(self.summary), 'summary'
+                )
+                self._data_manager.save_to_csv(
+                    split_ufloat_columns(self.error_generator_rates),
+                    'error_generator_rates'
                 )
 
                 # Written last and allowed to fail, so that a pyGSTi
@@ -2678,49 +2683,6 @@ def _format_metric(value: float | UFloat) -> str:
     if np.isnan(value):
         return '—'
     return f'{value:.4g}'
-
-
-def _split_uncertainties(summary: pd.DataFrame) -> pd.DataFrame:
-    """Split a GST summary's ufloats into value and error columns.
-
-    Each metric column becomes two, ``(metric, 'Value')`` and
-    ``(metric, 'Error')``. Entries without an error (plain floats) get a
-    NaN error. Used to save the summary as a csv, which cannot store
-    ufloats without rounding them.
-
-    Example:
-        >>> summary = pd.DataFrame(
-        ...     {'diamond_norm': [ufloat(0.07, 0.002), 0.0]},
-        ...     index=pd.MultiIndex.from_tuples(
-        ...         [('full TP', 'Gxpi2:0'), ('Target', 'Gxpi2:0')],
-        ...         names=['Mode', 'Gate'],
-        ...     ),
-        ... )
-        >>> split = _split_uncertainties(summary)
-        >>> split.columns.tolist()
-        [('diamond_norm', 'Value'), ('diamond_norm', 'Error')]
-        >>> split.to_numpy().tolist()
-        [[0.07, 0.002], [0.0, nan]]
-
-    Args:
-        summary (pd.DataFrame): GST summary table (``GST.summary``).
-
-    Returns:
-        pd.DataFrame: values and errors, with ``(metric, 'Value' |
-            'Error')`` columns.
-    """
-    return pd.concat(
-        {
-            name: pd.DataFrame({
-                'Value': column.map(unumpy.nominal_values).astype(float),
-                'Error': column.map(
-                    lambda v: v.s if isinstance(v, UFloat) else np.nan
-                ).astype(float),
-            })
-            for name, column in summary.items()
-        },
-        axis=1,
-    )
 
 
 def _with_errors(values: Any, errors: Any) -> Any:

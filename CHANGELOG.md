@@ -38,8 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for `SimultaneousGST`. `plot()` displays it before the PTM plots,
   whose subplot titles now show only the gate name instead of its
   process infidelity and diamond norm. With `Settings.save_data`, it is
-  saved as `summary.csv`, with a `Value` and an `Error` column per
-  metric.
+  saved as `summary.csv`, with each metric's value in a `<metric>`
+  column and, with error bars, its error in a `<metric> Uncertainty`
+  column (see `qcal.utils.split_ufloat_columns`).
 - `CB` uses the mid-circuit measurement (MCM) outcomes when benchmarking a
   cycle that contains MCMs, if the backend reports per-shot results for
   every circuit (`circuit.per_shot_results`, e.g. with
@@ -60,6 +61,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   outcomes as well.
 - `Gate.is_identity`: whether a gate is the identity, up to global phase.
   Non-unitary operations (measurements, reset) are never the identity.
+- With `Settings.save_data`, `CB` saves its summary table
+  (`subsystem_summary`) as `CB_summary.csv`. Each infidelity is saved as
+  a numeric value plus an `<column> Uncertainty` column (as fractions,
+  not percentages), with NaN where an infidelity is unavailable.
+- `qcal.utils.split_ufloat_columns(df)`: splits every column of a
+  DataFrame that holds `ufloat`s into a numeric `<column>` value column
+  and a `<column> Uncertainty` column (NaN for entries without an
+  uncertainty). Use it to save tables of `ufloat`s to csv without losing
+  precision. `qcal.math.utils.split_ufloat(x)` does the same for one
+  value, returning `(value, error)`.
 
 ### Changed
 
