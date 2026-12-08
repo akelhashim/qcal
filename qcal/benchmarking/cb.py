@@ -258,6 +258,1163 @@ def CB(
         Callable: CB class instance.
     """
 
+    return _cb_class(qpu)(
+        config=config,
+        cycle_or_circuit=cycle_or_circuit,
+        circuit_depths=circuit_depths,
+        n_decays=n_decays,
+        n_randomizations=n_randomizations,
+        decompose_to_zxzxz=decompose_to_zxzxz,
+        include_ref_cycle=include_ref_cycle,
+        targeted_decays=targeted_decays,
+        analyze_subsystems=analyze_subsystems,
+        readout_correction=readout_correction,
+        **kwargs,
+    )
+
+
+def CB1(
+    qpu:                  QPU,
+    config:               Config,
+    cycle:                dict | trueq.Cycle,  # noqa: F821 # type: ignore
+    circuit_depths:       Iterable[int],
+    tq_config:            str | trueq.Config | None = None,  # noqa: F821 # type: ignore
+    n_circuits:           int = 30,
+    n_decays:             int = 20,
+    targeted_errors:      Iterable[str] | trueq.math.Weyls | None = None,  # noqa: F821 # type: ignore
+    twirl:                str | trueq.Twirl = "P",  # noqa: F821 # type: ignore
+    propogate_correction: bool = False,
+    compiled_pauli:       bool = True,
+    include_ref_cycle:    bool = False,
+    include_rcal:         bool = False,
+    **kwargs,
+) -> Callable:
+    """Cycle Benchmarking.
+
+    This is a True-Q protocol and requires a valid True-Q license.
+
+    Args:
+        qpu (QPU): custom QPU object.
+        config (Config): qcal Config object.
+        cycle (dict, trueq.Cycle): cycle (or subcircuit) to benchmark.
+        circuit_depths (Iterable[int]): a list of positive integers specifying
+            how many interleaved cycles of the target cycle and
+            random Pauli operators to generate, for example, [4, 16, 64].
+        tq_config (str | trueq.Config | None, optional): True-Q config yaml file
+            or config object. Defaults to None.
+        n_circuits (int, optional): the number of circuits for each circuit
+            depth. Defaults to 30.
+        n_decays (int, optional): an integer specifying the total number of
+            randomly  chosen Pauli decay strings used to measure the process
+            infidelity or the probability of each error. Defaults to 20.
+            Warning: Setting this value lower than min(20, 4 ** n_qubits - 1)
+            may result in a biased estimate of the process fidelity, and
+            setting this value lower than min(40, 4 ** n_qubits - 1) may result
+            in a biased estimate of the probability for non-identity errors.
+        targeted_errors (Iterable[str] | trueq.math.Weyls | None, optional): A
+            True-Q Weyls instance, where each row specifies an error to measure.
+            Defaults to None. The identity Pauli will always be added to the
+            list of errors (or be the sole target if None is the argument),
+            which corresponds to measuring the process fidelity of the cycle.
+            For convenience, a list of strings can be given, e.g. ["XII",
+            "ZZY"], which will be used to instantiate a Weyls object.
+        twirl (str | trueq.Twirl, optional): The Twirl to use in this protocol.
+            Defaults to 'P'. You can also specify a twirling group that will be
+            used to automatically instantiate a twirl based on the labels in
+            the given cycles.
+        propagate_correction (bool, optional): whether to propagate correction
+            gates to the end of the circuit or compile them into neighbouring
+            cycles. Defaults to False. Warning: this can result in arbitrary
+            multi-qubit gates at the end of the circuit!
+        compiled_pauli (bool, optional): whether or not to compile a random
+            Pauli gate for each qubit in the cycle preceding a measurement
+            operation. Defaults to True.
+        include_ref_cycle (bool, optional): whether to benchmark the reference
+            cycle for the qubits in the target cycle. Defaults to False. This
+            is useful when one wants to benchmark the process fidelity of the
+            interleaved cycle, as opposed to the dressed cycle.
+        include_rcal (bool, optional): whether to measure RCAL circuits in the
+            same circuit collection as the SRB circuit. Defaults to False. If
+            True, readout correction will be apply to the fit results
+            automatically.
+
+    Returns:
+        Callable: CB class instance.
+    """
+
+    class CB(qpu):
+        """True-Q CB protocol."""
+
+        def __init__(
+            self,
+            config:               Config,
+            cycle:                dict | trueq.Cycle,  # noqa: F821 # type: ignore
+            circuit_depths:       Iterable[int],
+            tq_config:            str | trueq.Config = None,  # noqa: F821 # type: ignore
+            n_circuits:           int = 30,
+            n_decays:             int = 20,
+            targeted_errors:      Iterable[str] | trueq.math.Weyls | None = None,  # noqa: F821 # type: ignore
+            twirl:                str | trueq.Twirl = "P",  # noqa: F821 # type: ignore
+            propogate_correction: bool = False,
+            compiled_pauli:       bool = True,
+            include_ref_cycle:    bool = False,
+            include_rcal:         bool = False,
+            **kwargs,
+        ) -> None:
+            from qcal.interface.trueq.compiler import TrueqCompiler
+            from qcal.interface.trueq.transpiler import TrueqTranspiler
+
+            try:
+                import trueq as tq
+                logger.info(f" True-Q version: {tq.__version__}")
+            except ImportError:
+                logger.warning(" Unable to import trueq!")
+
+            self._cycle = cycle
+            self._circuit_depths = circuit_depths
+            self._n_circuits = n_circuits
+            self._n_decays = n_decays
+            self._targeted_errors = targeted_errors
+            self._twirl = twirl
+            self._propagate_correction = propogate_correction
+            self._compiled_pauli = compiled_pauli
+            self._include_ref_cycle = include_ref_cycle
+            self._include_rcal = include_rcal
+
+            compiler = kwargs.get(
+                "compiler", TrueqCompiler(
+                    config if tq_config is None else tq_config
+                )
+            )
+            kwargs.pop("compiler", None)
+
+            transpiler = kwargs.get("transpiler", TrueqTranspiler())
+            kwargs.pop("transpiler", None)
+
+            qpu.__init__(
+                self, config=config, compiler=compiler, transpiler=transpiler,
+                **kwargs
+            )
+
+        def generate_circuits(self):
+            """Generate all True-Q CB circuits."""
+            logger.info(" Generating circuits from True-Q...")
+            import trueq as tq
+
+            self._circuits = tq.make_cb(
+                cycles=self._cycle,
+                n_random_cycles=self._circuit_depths,
+                n_circuits=self._n_circuits,
+                n_decays=self._n_decays,
+                targeted_errors=self._targeted_errors,
+                twirl=self._twirl,
+                propagate_correction=self._propagate_correction,
+                compiled_pauli=self._compiled_pauli,
+            )
+
+            if self._include_ref_cycle:
+                self._circuits += tq.make_cb(
+                    cycles=tq.Cycle({}),
+                    n_random_cycles=self._circuit_depths,
+                    n_circuits=self._n_circuits,
+                    n_decays=self._n_decays,
+                    targeted_errors=self._targeted_errors,
+                    twirl=self._twirl,
+                    compiled_pauli=self._compiled_pauli,
+                )
+
+            if self._include_rcal:
+                self._circuits += tq.make_rcal(self._circuits.labels)
+
+            self._circuits.shuffle()
+
+        def analyze(self):
+            """Analyze the CB results."""
+            logger.info(" Analyzing the results...")
+            import trueq as tq
+
+            print("")
+            if self._include_ref_cycle:
+                cycle_subset = self._circuits.subset(cycles=[(tq.Cycle({}),)])
+                ref_subset = self._circuits.subset(
+                    cycles=[
+                        (self._cycle,)
+                        if isinstance(self._cycle, tq.Cycle)
+                        else (tq.Cycle(self._cycle),)
+                    ]
+                )
+                try:
+                    print(cycle_subset.fit(analyze_dim=2))
+                    print(ref_subset.fit(analyze_dim=2))
+                    e_C, err = compute_cycle_infidelity1(
+                        cycle_subset, ref_subset
+                    )
+                    print(
+                        f"Bare cycle infidelity: e_C = {e_C} ({err})\n"
+                    )
+                except Exception:
+                    logger.warning(" Unable to fit the estimate collection!")
+
+            else:
+                try:
+                    print(self._circuits.fit(analyze_dim=2))
+                except Exception:
+                    logger.warning(" Unable to fit the estimate collection!")
+
+        def save(self):
+            """Save all circuits and data."""
+            clear_output(wait=True)
+            self._data_manager._exp_id += (
+                f"_CB1{''.join('Q' + str(q) for q in self._circuits.labels)}"
+            )
+            if Settings.save_data:
+                qpu.save(self)
+
+        def plot(self) -> None:
+            """Plot the CB fit results."""
+            # Plot the raw curves
+            ncols = 2 if self._include_ref_cycle else 1
+            figsize = (6 * ncols, 5)
+            fig, axes = plt.subplots(
+                1, ncols, figsize=figsize, layout="constrained"
+            )
+            self._circuits.plot.raw(axes=axes)
+            for i in range(ncols):
+                if ncols == 1:
+                    ax = axes
+                elif ncols == 2:
+                    ax = axes[i]
+                ax.set_title(ax.get_title(), fontsize=20)
+                ax.xaxis.get_label().set_fontsize(15)
+                ax.yaxis.get_label().set_fontsize(15)
+                ax.tick_params(axis="both", which="major", labelsize=12)
+                handles, labels = ax.get_legend_handles_labels()
+                ax.legend(handles[:5], labels[:5], fontsize=12)
+                # ax.legend(prop=dict(size=12))
+                ax.grid(True)
+
+            fig.set_tight_layout(True)
+            if Settings.save_data:
+                fig.savefig(
+                    self._data_manager._save_path + "CB_decays.png", dpi=300
+                )
+            plt.show()
+
+            # Plot the CB infidelities
+            nrows = 2 if self._include_ref_cycle else 1
+            figsize = (8, 5 * nrows)
+            fig, axes = plt.subplots(
+                nrows, 1, figsize=figsize, layout="constrained"
+            )
+            self._circuits.plot.compare_pauli_infidelities(axes=axes)
+            for i in range(nrows):
+                if nrows == 1:
+                    ax = axes
+                elif nrows == 2:
+                    ax = axes[i]
+                ax.set_title(ax.get_title(), fontsize=18)
+                ax.xaxis.get_label().set_fontsize(15)
+                ax.yaxis.get_label().set_fontsize(15)
+                ax.tick_params(axis="both", which="major", labelsize=12)
+                ax.legend(prop={"size": 12})
+                ax.grid(True)
+
+            fig.set_tight_layout(True)
+            if Settings.save_data:
+                fig.savefig(
+                    self._data_manager._save_path + "CB_infidelities.png",
+                    dpi=600
+                )
+                fig.savefig(
+                    self._data_manager._save_path + "CB_infidelities.pdf"
+                )
+                fig.savefig(
+                    self._data_manager._save_path + "CB_infidelities.svg"
+                )
+            plt.show()
+
+            if any(res.dim == 3 for res in self._circuits.results):
+                analyze_leakage(
+                    self._circuits, filename=self._data_manager._save_path
+                )
+
+        def final(self) -> None:
+            """Final benchmarking method."""
+            print(f"\nRuntime: {repr(self._runtime)[8:]}\n")
+
+        def run(self):
+            """Run all experimental methods and analyze results."""
+            self.generate_circuits()
+            qpu.run(self, self._circuits, auto_save=False)
+            self.save()
+            self.analyze()
+            self.plot()
+            self.final()
+
+    return CB(
+        qpu=qpu,
+        config=config,
+        cycle=cycle,
+        circuit_depths=circuit_depths,
+        tq_config=tq_config,
+        n_circuits=n_circuits,
+        n_decays=n_decays,
+        targeted_errors=targeted_errors,
+        twirl=twirl,
+        propogate_correction=propogate_correction,
+        compiled_pauli=compiled_pauli,
+        include_ref_cycle=include_ref_cycle,
+        include_rcal=include_rcal,
+        **kwargs,
+    )
+
+
+def SC(
+    qpu:                  QPU,
+    config:               Config,
+    cycle:                dict | trueq.Cycle,  # noqa: F821 # type: ignore
+    circuit_depths:       Iterable[int],
+    tq_config:            str | trueq.Config = None,  # noqa: F821 # type: ignore
+    n_circuits:           int = 30,
+    pauli_decays:         Iterable[str] | trueq.math.Weyls | None = None,  # noqa: F821 # type: ignore
+    twirl:                str | trueq.Twirl = "P",  # noqa: F821 # type: ignore
+    propogate_correction: bool = False,
+    compiled_pauli:       bool = True,
+    include_rcal:         bool = False,
+    **kwargs,
+) -> Callable:
+    """Stochastic Calibration.
+
+    SC is nearly identical to CB. The only difference is that in SC measurement
+    bases (specified as eigenbases of Pauli operators) are explicitly chosen
+    rather than randomly sampled. The measurement bases to be characterized
+    should be selected so that they anticommute with some error(s) which are of
+    concern so that the error(s) contribute(s) to the element of the process
+    matrix corresponding to the Pauli decay.
+
+    This is a True-Q protocol and requires a valid True-Q license.
+
+    Args:
+        qpu (QPU): custom QPU object.
+        config (Config): qcal Config object.
+        cycle (dict, trueq.Cycle): cycle (or subcircuit) to benchmark.
+        circuit_depths (Iterable[int]): iterable of positive integers
+            specifying how many interleaved cycles of the target cycle and
+            random Pauli operators to generate, for example, [4, 16, 64].
+        tq_config (str | trueq.Config, optional): True-Q config yaml file or
+            config object. Defaults to None.
+        n_circuits (int, optional): the number of circuits for each circuit
+            depth. Defaults to 30.
+        pauli_decays (Iterable[str] | trueq.math.Weyls | None, optional): A
+            True-Q Weyls instance, where the rows specify which elements of the
+            diagonalized error channel should be estimated. These should be
+            chosen to anticommute with the Hamiltonian terms of a known noise
+            source to be optimized. As a convenience, a list of strings can be
+            given, e.g. ["XII", "ZZY"], which will be used to instantiate a
+            Weyls object.
+        twirl (str | trueq.Twirl, optional): The Twirl to use in this protocol.
+            Defaults to 'P'. You can also specify a twirling group that will be
+            used to automatically instantiate a twirl based on the labels in
+            the given cycles.
+        propagate_correction (bool, optional): whether to propagate correction
+            gates to the end of the circuit or compile them into neighbouring
+            cycles. Defaults to False. Warning: this can result in arbitrary
+            multi-qubit gates at the end of the circuit!
+        compiled_pauli (bool, optional): whether or not to compile a random
+            Pauli gate for each qubit in the cycle preceding a measurement
+            operation. Defaults to True.
+        include_rcal (bool, optional): whether to measure RCAL circuits in the
+            same circuit collection as the SRB circuit. Defaults to False. If
+            True, readout correction will be apply to the fit results
+            automatically.
+
+    Returns:
+        Callable: SC class instance.
+    """
+
+    class SC(qpu):
+        """True-Q SC protocol."""
+
+        def __init__(
+            self,
+            config:               Config,
+            cycle:                dict | trueq.Cycle,  # noqa: F821 # type: ignore
+            circuit_depths:       Iterable[int],
+            tq_config:            str | trueq.Config = None,  # noqa: F821 # type: ignore
+            n_circuits:           int = 30,
+            pauli_decays:         Iterable[str] | trueq.math.Weyls | None = None,  # noqa: F821 # type: ignore
+            twirl:                str | trueq.Twirl = "P",  # noqa: F821 # type: ignore
+            propogate_correction: bool = False,
+            compiled_pauli:       bool = True,
+            include_rcal:         bool = False,
+            **kwargs,
+        ) -> None:
+            from qcal.interface.trueq.compiler import TrueqCompiler
+            from qcal.interface.trueq.transpiler import TrueqTranspiler
+
+            try:
+                import trueq as tq
+                logger.info(f" True-Q version: {tq.__version__}")
+            except ImportError:
+                logger.warning(" Unable to import trueq!")
+
+            self._cycle = cycle
+            self._circuit_depths = circuit_depths
+            self._n_circuits = n_circuits
+            self._pauli_decays = pauli_decays
+            self._twirl = twirl
+            self._propagate_correction = propogate_correction
+            self._compiled_pauli = compiled_pauli
+            self._include_rcal = include_rcal
+
+            compiler = kwargs.get(
+                "compiler", TrueqCompiler(
+                    config if tq_config is None else tq_config
+                )
+            )
+            kwargs.pop("compiler", None)
+
+            transpiler = kwargs.get("transpiler", TrueqTranspiler())
+            kwargs.pop("transpiler", None)
+
+            qpu.__init__(
+                self, config=config, compiler=compiler, transpiler=transpiler,
+                **kwargs
+            )
+
+        def generate_circuits(self):
+            """Generate all True-Q SC circuits."""
+            logger.info(" Generating circuits from True-Q...")
+            import trueq as tq
+
+            self._circuits = tq.make_sc(
+                cycles=self._cycle,
+                n_random_cycles=self._circuit_depths,
+                n_circuits=self._n_circuits,
+                pauli_decays=self._pauli_decays,
+                twirl=self._twirl,
+                propagate_correction=self._propagate_correction,
+                compiled_pauli=self._compiled_pauli,
+            )
+
+            if self._include_rcal:
+                self._circuits += tq.make_rcal(self._circuits.labels)
+
+            self._circuits.shuffle()
+
+        def analyze(self):
+            """Analyze the SC results."""
+            logger.info(" Analyzing the results...")
+
+            try:
+                print(self._circuits.fit(analyze_dim=2))
+            except Exception:
+                logger.warning(" Unable to fit the estimate collection!")
+
+        def save(self):
+            """Save all circuits and data."""
+            clear_output(wait=True)
+            self._data_manager._exp_id += (
+                f"_SC{''.join('Q' + str(q) for q in self._circuits.labels)}"
+            )
+            if Settings.save_data:
+                qpu.save(self)
+
+        def plot(self) -> None:
+            """Plot the SC fit results."""
+            # Plot the raw curves
+            ncols = 1
+            figsize = (6 * ncols, 5)
+            fig, axes = plt.subplots(
+                1, ncols, figsize=figsize, layout="constrained"
+            )
+            self._circuits.plot.raw(axes=axes)
+            for i in range(ncols):
+                if ncols == 1:
+                    ax = axes
+                elif ncols == 2:
+                    ax = axes[i]
+                ax.set_title(ax.get_title(), fontsize=20)
+                ax.xaxis.get_label().set_fontsize(15)
+                ax.yaxis.get_label().set_fontsize(15)
+                ax.tick_params(axis="both", which="major", labelsize=12)
+                handles, labels = ax.get_legend_handles_labels()
+                ax.legend(handles[:5], labels[:5], fontsize=12)
+                # ax.legend(prop=dict(size=12))
+                ax.grid(True)
+
+            fig.set_tight_layout(True)
+            if Settings.save_data:
+                fig.savefig(
+                    self._data_manager._save_path + "SC_decays.png", dpi=300
+                )
+            plt.show()
+
+            # Plot the SC infidelities
+            nrows = 1
+            figsize = (8, 5 * nrows)
+            fig, axes = plt.subplots(
+                nrows, 1, figsize=figsize, layout="constrained"
+            )
+            self._circuits.plot.compare_pauli_infidelities(axes=axes)
+            for i in range(nrows):
+                if nrows == 1:
+                    ax = axes
+                elif nrows == 2:
+                    ax = axes[i]
+                ax.set_title(ax.get_title(), fontsize=18)
+                ax.xaxis.get_label().set_fontsize(15)
+                ax.yaxis.get_label().set_fontsize(15)
+                ax.tick_params(axis="both", which="major", labelsize=12)
+                ax.legend(prop={"size": 12})
+                ax.grid(True)
+
+            fig.set_tight_layout(True)
+            if Settings.save_data:
+                fig.savefig(
+                    self._data_manager._save_path + "SC_infidelities.png",
+                    dpi=600
+                )
+                fig.savefig(
+                    self._data_manager._save_path + "SC_infidelities.pdf"
+                )
+                fig.savefig(
+                    self._data_manager._save_path + "SC_infidelities.svg"
+                )
+            plt.show()
+
+            if any(res.dim == 3 for res in self._circuits.results):
+                analyze_leakage(
+                    self._circuits, filename=self._data_manager._save_path
+                )
+
+        def final(self) -> None:
+            """Final benchmarking method."""
+            print(f"\nRuntime: {repr(self._runtime)[8:]}\n")
+
+        def run(self):
+            """Run all experimental methods and analyze results."""
+            self.generate_circuits()
+            qpu.run(self, self._circuits, auto_save=False)
+            self.save()
+            self.analyze()
+            self.plot()
+            self.final()
+
+    return SC(
+        qpu=qpu,
+        config=config,
+        cycle=cycle,
+        circuit_depths=circuit_depths,
+        tq_config=tq_config,
+        n_circuits=n_circuits,
+        pauli_decays=pauli_decays,
+        twirl=twirl,
+        propogate_correction=propogate_correction,
+        compiled_pauli=compiled_pauli,
+        include_rcal=include_rcal,
+        **kwargs,
+    )
+
+
+def _mean_sem(evs: list[float]) -> ufloat:
+    """Mean ± SEM of a list of signed expectation values.
+
+    Args:
+        evs (list[float]): signed expectation values from repeated
+            randomizations of the same (Pauli, depth) pair.
+
+    Returns:
+        ufloat: ufloat(nan, nan) if evs is empty; ufloat(mean, 0) if
+            there is exactly one value; otherwise ufloat(mean, SEM).
+    """
+    if not evs:
+        return ufloat(np.nan, np.nan)
+    mean = float(np.mean(evs))
+    sem = (
+        float(np.std(evs, ddof=1)) / np.sqrt(len(evs))
+        if len(evs) > 1 else 0.0
+    )
+    return ufloat(mean, sem)
+
+
+def _decay_array(
+    circuit_depths: Sequence[int],
+    evs_by_depth:   dict[int, list[float]],
+) -> np.ndarray:
+    """Build a per-depth decay array of ufloats (mean ± SEM).
+
+    Args:
+        circuit_depths (Sequence[int]): depths, in output order.
+        evs_by_depth (dict[int, list[float]]): depth to list of signed
+            EVs from repeated randomizations; a missing depth is
+            treated as having no data.
+
+    Returns:
+        np.ndarray: 1D array of ufloats, one per entry of
+            circuit_depths, in the same order.
+    """
+    return np.array([
+        _mean_sem(evs_by_depth.get(depth, [])) for depth in circuit_depths
+    ])
+
+
+def _fit_decay_curve(
+    depths:     np.ndarray,
+    decay:      np.ndarray,
+    label:      str,
+    experiment: str,
+) -> tuple[FitExponential | None, ufloat | None]:
+    """Fit EV(d) = A * f^d (offset fixed to 0) to a decay curve.
+
+    Args:
+        depths (np.ndarray): circuit depths (float array).
+        decay (np.ndarray): ufloat array of EV(d), same length/order as
+            depths; NaN entries are dropped before fitting.
+        label (str): human-readable identifier for warning messages,
+            e.g. "Pauli XYI" or "subsystem (1, 2) pattern 'IXII'".
+        experiment (str): experiment name, for warning messages.
+
+    Returns:
+        tuple[FitExponential | None, ufloat | None]: (fit, fidelity) on
+            success, where fidelity = exp(-b); (None, None) if there
+            wasn't enough valid data, the fit failed, or its
+            uncertainty couldn't be estimated (a warning is logged for
+            whichever case applies).
+    """
+    evs_arr = unumpy.nominal_values(decay)
+    sems = unumpy.std_devs(decay)
+    valid = ~np.isnan(evs_arr)
+    if valid.sum() < 2:
+        logger.warning(f" Not enough data for {label} ({experiment}).")
+        return None, None
+
+    fit = FitExponential()
+    params = fit.model.make_params(a=1.0, b=0.01, c=0)
+    params['c'].vary = False
+    # Weight each depth by 1/SEM and take the parameter uncertainty
+    # directly from the SEMs (scale_covar=False), rather than from the
+    # residual scatter about the fit, which is meaningless with few
+    # depths (exactly zero with two). Without a usable SEM at every
+    # depth (e.g. a single randomization), fall back to an unweighted
+    # fit with residual-scaled uncertainties.
+    valid_sems = sems[valid]
+    if np.all(np.isfinite(valid_sems)) and np.all(valid_sems > 0):
+        fit.fit(
+            depths[valid], evs_arr[valid], params=params,
+            weights=1 / valid_sems, scale_covar=False,
+        )
+    else:
+        logger.warning(
+            f" Missing SEM for {label} ({experiment}); fitting "
+            "unweighted, so the fidelity uncertainty is estimated "
+            "from the fit residuals and may be unreliable."
+        )
+        fit.fit(depths[valid], evs_arr[valid], params=params)
+    if not fit.fit_success:
+        logger.warning(f" Fit failed for {label} ({experiment}).")
+        return None, None
+
+    b = fit.fit_params['b']
+    if b.stderr is None:
+        logger.warning(
+            f" Unable to estimate fit uncertainty for {label} "
+            f"({experiment})."
+        )
+        return None, None
+
+    return fit, uexp(-ufloat(b.value, b.stderr))
+
+
+def _polarization_and_infidelity(
+    fidelities: list[ufloat],
+    n_qubits:   int,
+) -> tuple[ufloat, ufloat]:
+    """Average a list of Pauli fidelities into a polarization, and
+    convert that to a process infidelity.
+
+    Args:
+        fidelities (list[ufloat]): per-Pauli fidelities to average.
+        n_qubits (int): number of qubits the average is over.
+
+    Returns:
+        tuple[ufloat, ufloat]: (polarization, process infidelity),
+            where e_F = (d^2 - 1) / d^2 * (1 - polarization) and
+            d = 2**n_qubits.
+    """
+    polarization = sum(fidelities) / len(fidelities)
+    d = 2 ** n_qubits
+    e_F = (d**2 - 1) / d**2 * (1 - polarization)
+    return polarization, e_F
+
+
+def _propagate_sign(
+    decay_pauli:      PauliString,
+    twirl_paulis:     list[PauliString],
+    cycle_or_circuit: Cycle | Circuit,
+    depth:            int,
+) -> int:
+    """Determine the ±1 eigenstate sign after ideal evolution.
+
+    In the Heisenberg picture, the measurement observable S is propagated
+    backward through the circuit. Each application of the cycle G
+    transforms S → G†SG, so twirl layer i (0-indexed; i = 0 is the
+    leading twirl, before the first cycle application) sees the effective
+    Pauli (G†)^(depth - i) S G^(depth - i).
+
+    Since G is Clifford, it permutes the Pauli strings, so S lies on a
+    finite orbit S, G(S), G²(S), ... (with G(S) = GSG†) of some period p,
+    and G† steps backward along it. The effective Pauli at twirl i is
+    therefore orbit[(i - depth) % p]. Conjugation signs are not tracked:
+    since G^depth ∝ I, they multiply to +1 over the whole circuit.
+
+    The sign flips whenever the effective Pauli and the twirl anticommute
+    (odd number of qubit positions where both are non-identity and differ).
+
+    Args:
+        decay_pauli (PauliString): the Pauli decay string, ordered by
+            `cycle_or_circuit.qubits`, e.g. ('X', 'Z', 'I').
+        twirl_paulis (list[PauliString]): all d+1 Pauli twirl layers.
+        cycle_or_circuit (Cycle | Circuit): the benchmarked cycle or
+            circuit.
+        depth (int): number of cycle applications d.
+
+    Returns:
+        int: +1 or -1.
+    """
+    orbit = _pauli_orbit(tuple(decay_pauli), cycle_or_circuit)
+    period = len(orbit)
+
+    sign = 1
+    for i, twirl in enumerate(twirl_paulis):
+        effective = orbit[(i - depth) % period]
+        n_anticommuting = sum(
+            1
+            for p, q in zip(effective, twirl, strict=True)
+            if p != 'I' and q != 'I' and p != q
+        )
+        if n_anticommuting % 2 == 1:
+            sign *= -1
+    return sign
+
+
+@lru_cache(maxsize=None)
+def _pauli_orbit(
+    decay_pauli:      PauliString,
+    cycle_or_circuit: Cycle | Circuit,
+) -> tuple[PauliString, ...]:
+    """Orbit of a Pauli string under conjugation by a Clifford.
+
+    Cached, since the orbit depends only on the Pauli and the cycle, but
+    is needed for every depth, randomization, and subsystem.
+
+    Args:
+        decay_pauli (PauliString): the starting Pauli string, ordered by
+            `cycle_or_circuit.qubits`.
+        cycle_or_circuit (Cycle | Circuit): the Clifford cycle or circuit.
+
+    Returns:
+        tuple[PauliString, ...]: S, G(S), G²(S), ... up to (excluding) the
+            return to S, where G(S) = GSG†.
+    """
+    orbit = [decay_pauli]
+    while True:
+        next_pauli, _ = conjugate_pauli(orbit[-1], cycle_or_circuit)
+        if next_pauli == decay_pauli:
+            break
+        orbit.append(next_pauli)
+    return tuple(orbit)
+
+
+def _decay_label(
+    pauli: str, has_fit: bool, f_p: ufloat | None
+) -> str:
+    """Legend label for one Pauli decay.
+
+    Args:
+        pauli (str): the Pauli string (possibly abbreviated).
+        has_fit (bool): whether the decay was fit successfully.
+        f_p (ufloat | None): the fitted Pauli fidelity, if any.
+
+    Returns:
+        str: 'P: f=0.9876 (0.0012)' when fit with a fidelity, 'P: Fit'
+            when fit without one, and 'P' otherwise.
+    """
+    if not has_fit:
+        return pauli
+    if f_p is None:
+        return f'{pauli}: Fit'
+    return f'{pauli}: f={f_p.n:.4f} ({f_p.s:.4f})'
+
+
+def _abbreviate_pauli(
+    pauli: str, max_len: int = 9, n_keep: int = 3
+) -> str:
+    """Shorten a long Pauli string by eliding its middle.
+
+    A key that includes the MCM outcomes ('<Pauli>:<mask>', see
+    CB.pauli_decays) has its Pauli and mask shortened separately, so
+    the separator and both ends of each survive.
+
+    Example:
+        >>> _abbreviate_pauli('XYIZZIXZXY')
+        'XYI...ZXY'
+        >>> _abbreviate_pauli('IIIXX')
+        'IIIXX'
+        >>> _abbreviate_pauli('IIIXX:ZIIII')
+        'IIIXX:ZIIII'
+        >>> _abbreviate_pauli('XYIZZIXZXY:ZIIIIIIIIZ')
+        'XYI...ZXY:ZII...IIZ'
+
+    Args:
+        pauli (str): the Pauli string, or a '<Pauli>:<mask>' key.
+        max_len (int, optional): Pauli strings (and masks) at most this
+            long are returned unchanged. Defaults to 9.
+        n_keep (int, optional): number of characters kept at each end.
+            Defaults to 3.
+
+    Returns:
+        str: the (possibly abbreviated) Pauli string or key.
+    """
+    if _MASK_SEPARATOR in pauli:
+        return _MASK_SEPARATOR.join(
+            _abbreviate_pauli(part, max_len, n_keep)
+            for part in pauli.split(_MASK_SEPARATOR)
+        )
+    if len(pauli) <= max_len:
+        return pauli
+    return f'{pauli[:n_keep]}...{pauli[-n_keep:]}'
+
+
+def _truncate_legend(
+    handles: list, labels: list[str], max_entries: int = 24
+) -> tuple[list, list[str]]:
+    """Keep only the first and last legend entries, with a vertical
+    ellipsis between them, when there are too many to list.
+
+    Args:
+        handles (list): legend handles.
+        labels (list[str]): legend labels, one per handle.
+        max_entries (int, optional): maximum number of real entries to
+            show. Defaults to 24.
+
+    Returns:
+        tuple[list, list[str]]: the (possibly truncated) handles and
+            labels.
+    """
+    if len(handles) <= max_entries:
+        return handles, labels
+    n_head = (max_entries + 1) // 2
+    n_tail = max_entries - n_head
+    spacer = Line2D([], [], linestyle='none', marker='none')
+    return (
+        handles[:n_head] + [spacer] + handles[-n_tail:],
+        labels[:n_head]
+        + [f'⋮ ({len(handles) - max_entries} more)']
+        + labels[-n_tail:],
+    )
+
+
+def _mcm_layout(
+    cycle_or_circuit: Cycle | Circuit,
+) -> tuple[tuple[tuple[int, ...], ...] | None, str]:
+    """Measurement cycles of one application of a cycle or circuit.
+
+    The MCM outcomes can only be analyzed (see CB.analyze) if the
+    mid-circuit measurements form an MCM layer in the sense of
+    arXiv:2406.09299: every measurement is a computational-basis
+    measurement without feedforward, each measured qubit is measured
+    once per application of cycle_or_circuit, and no other gate acts on
+    a measured qubit (other than identities).
+
+    Args:
+        cycle_or_circuit (Cycle | Circuit): the benchmarked cycle or
+            circuit.
+
+    Returns:
+        tuple[tuple[tuple[int, ...], ...] | None, str]: (the sorted
+            qubits measured in each measurement cycle, in order, and an
+            empty string) if the layer is supported, or (None, the
+            reason why not) otherwise. A cycle or circuit without
+            measurements gives an empty layout.
+    """
+    cycles = (
+        [cycle_or_circuit] if isinstance(cycle_or_circuit, Cycle)
+        else [c for c in cycle_or_circuit.cycles if not c.is_barrier]
+    )
+
+    layout = []
+    measured: set[int] = set()
+    for cycle in cycles:
+        reads = []
+        for gate in cycle.gates:
+            if not gate.is_measurement:
+                continue
+            basis = str(gate.params.get('basis', 'Z')).upper()
+            if basis not in ('Z', '+Z'):
+                return None, (
+                    f"the MCM on qubit(s) {gate.qubits} is in the "
+                    f"'{basis}' basis, not the Z basis"
+                )
+            if gate.params.get('apply'):
+                return None, (
+                    f"the MCM on qubit(s) {gate.qubits} has conditional "
+                    "feedforward"
+                )
+            reads.extend(gate.qubits)
+        if reads:
+            if measured & set(reads) or len(set(reads)) != len(reads):
+                return None, (
+                    "a qubit is measured more than once per application "
+                    "of cycle_or_circuit"
+                )
+            measured.update(reads)
+            layout.append(tuple(sorted(reads)))
+
+    for cycle in cycles:
+        for gate in cycle.gates:
+            if (
+                not gate.is_measurement
+                and measured & set(gate.qubits)
+                and not gate.is_identity
+            ):
+                return None, (
+                    f"the gate {gate.name} acts on measured qubit(s) "
+                    f"{tuple(measured & set(gate.qubits))}"
+                )
+    return tuple(layout), ''
+
+
+def _mcm_shot_data(
+    per_shot_results:  PerShotResults,
+    qubits:            tuple[int, ...],
+    layout:            tuple[tuple[int, ...], ...],
+    twirl_strings:     list[str],
+    depth:             int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Per-shot final outcomes and MCM error parities of a CB circuit.
+
+    The circuit applies cycle_or_circuit `depth` times, the i-th
+    application (0-indexed) preceded by the twirls twirl_strings[0..i].
+    Each measured qubit starts in |0> and only Paulis and measurements
+    act on it, so its ideal MCM outcome in the i-th application is the
+    parity of the number of X or Y twirls on it up to then. Each MCM
+    outcome is XORed with its ideal value, and these are XORed over all
+    applications for each measured qubit.
+
+    Args:
+        per_shot_results (PerShotResults): the circuit's per-shot
+            results.
+        qubits (tuple[int, ...]): the CB qubits, in bitstring order.
+        layout (tuple[tuple[int, ...], ...]): qubits measured in each
+            measurement cycle of one application (see _mcm_layout).
+        twirl_strings (list[str]): the circuit's d+1 joined twirl
+            strings, ordered by qubits.
+        depth (int): number of applications of cycle_or_circuit.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]: (final,
+            final_leaked, mcm, mcm_leaked), each of shape (n_shots,
+            n_qubits) with columns ordered by qubits. final holds the
+            final outcomes, mcm the XOR over applications of each MCM
+            outcome with its ideal value (0 for unmeasured qubits), and
+            final_leaked/mcm_leaked whether that outcome (or any MCM
+            outcome of that qubit) is not 0 or 1.
+
+    Raises:
+        ValueError: if the per-shot results don't have the measurement
+            cycles expected from layout and depth.
+    """
+    position = {q: i for i, q in enumerate(qubits)}
+    cycle_columns: dict[int, dict[int, int]] = {}
+    for col, (cycle, q) in enumerate(per_shot_results.columns):
+        cycle_columns.setdefault(cycle, {})[q] = col
+    cycles = [cycle_columns[c] for c in sorted(cycle_columns)]
+
+    n_mcm_cycles = depth * len(layout)
+    if len(cycles) != n_mcm_cycles + 1:
+        raise ValueError(
+            f"Expected {n_mcm_cycles + 1} measurement cycles in the "
+            f"per-shot results of a depth-{depth} circuit, got "
+            f"{len(cycles)}."
+        )
+    if set(cycles[-1]) != set(qubits):
+        raise ValueError(
+            f"The final measurement cycle measures qubits "
+            f"{sorted(cycles[-1])}, but CB measures {list(qubits)}."
+        )
+
+    outcomes = np.asarray(per_shot_results.outcomes)
+    n_shots = outcomes.shape[0]
+    final = np.column_stack([outcomes[:, cycles[-1][q]] for q in qubits])
+    final_leaked = final > 1
+
+    mcm = np.zeros((n_shots, len(qubits)), dtype=np.int64)
+    mcm_leaked = np.zeros((n_shots, len(qubits)), dtype=bool)
+    for j in range(n_mcm_cycles):
+        application, k = divmod(j, len(layout))
+        if set(cycles[j]) != set(layout[k]):
+            raise ValueError(
+                f"Measurement cycle {j} measures qubits "
+                f"{sorted(cycles[j])}, but expected {list(layout[k])}."
+            )
+        for q in layout[k]:
+            i = position[q]
+            ideal = sum(
+                twirl[i] in ('X', 'Y')
+                for twirl in twirl_strings[:application + 1]
+            ) % 2
+            reads = outcomes[:, cycles[j][q]].astype(np.int64)
+            mcm_leaked[:, i] |= reads > 1
+            mcm[:, i] ^= (reads ^ ideal) & 1
+    return final, final_leaked, mcm, mcm_leaked
+
+
+def _mcm_parity_ev(
+    data:            tuple[np.ndarray, ...],
+    final_positions: tuple[int, ...],
+    mcm_positions:   tuple[int, ...],
+) -> float:
+    """Expectation value of a final parity times an MCM error parity.
+
+    Shots in which any of the outcomes involved leaked are discarded.
+
+    Args:
+        data (tuple[np.ndarray, ...]): output of _mcm_shot_data.
+        final_positions (tuple[int, ...]): positions of the final
+            outcomes in the parity.
+        mcm_positions (tuple[int, ...]): positions of the measured
+            qubits whose MCM error parities are included.
+
+    Returns:
+        float: unsigned expectation value, or NaN if every shot was
+            discarded.
+    """
+    final, final_leaked, mcm, mcm_leaked = data
+    fp, mp = list(final_positions), list(mcm_positions)
+    parity = (final[:, fp].sum(axis=1) + mcm[:, mp].sum(axis=1)) % 2
+    valid = ~(final_leaked[:, fp].any(axis=1) | mcm_leaked[:, mp].any(axis=1))
+    if not valid.any():
+        return np.nan
+    return float(np.mean(1 - 2 * parity[valid]))
+
+
+def _nonzero_masks(
+    measured_positions: Sequence[int], n_qubits: int
+) -> list[tuple[str, tuple[int, ...]]]:
+    """Every nonzero mask over a set of measured qubits.
+
+    Args:
+        measured_positions (Sequence[int]): positions of the measured
+            qubits.
+        n_qubits (int): length of each mask string.
+
+    Returns:
+        list[tuple[str, tuple[int, ...]]]: (mask string, positions in
+            the mask) for every nonempty subset of measured_positions,
+            where the mask string has 'Z' at those positions and 'I'
+            elsewhere, e.g. ('ZI', (0,)).
+    """
+    masks = []
+    for k in range(1, len(measured_positions) + 1):
+        for positions in itertools.combinations(measured_positions, k):
+            mask = ''.join(
+                'Z' if i in positions else 'I' for i in range(n_qubits)
+            )
+            masks.append((mask, positions))
+    return masks
+
+
+def _mask_key(pauli: str, mask: str) -> str:
+    """Key of a decay that includes the MCM outcomes, e.g. 'IX:ZI'.
+
+    Args:
+        pauli (str): Pauli measured at the end of the circuit.
+        mask (str): 'Z' on every measured qubit whose MCM outcomes are
+            included in the parity, and 'I' elsewhere.
+
+    Returns:
+        str: '<pauli>:<mask>'.
+    """
+    return f'{pauli}{_MASK_SEPARATOR}{mask}'
+
+
+def _mcm_polarization_and_infidelity(
+    fidelities:  dict[str, ufloat],
+    n_qubits:    int,
+    n_measured:  int,
+) -> tuple[ufloat, ufloat]:
+    """Polarization and process infidelity of a layer with MCMs.
+
+    By arXiv:2406.09299 (Eqs. 13, 17), the process fidelity of the
+    (randomly compiled) MCM layer is the average of the decays r_(P, t)
+    over every final Pauli P (I or Z on the n_measured measured qubits,
+    any Pauli on the rest) and every MCM mask t, so 4^n_qubits pairs,
+    with r_(I, 0) = 1. The decays with t = 0, keyed by P, are the
+    ordinary CB decays, which ignore the MCM outcomes; the rest, keyed
+    by '<P>:<t>' (see _mask_key), include them.
+
+    The final Paulis are a uniform sample, so the average is estimated
+    in two strata: the 2^m - 1 pairs with P = I and t != 0, estimated by
+    their mean, and the (N - 1) 2^m pairs with P != I, estimated by the
+    mean over sampled P of each P's mean over t, where N = 4^(n - m)
+    2^m is the number of final Paulis. This is exact if every P was
+    sampled.
+
+    Args:
+        fidelities (dict[str, ufloat]): fidelity of each decay, keyed by
+            P (for t = 0) or '<P>:<t>' (for t != 0).
+        n_qubits (int): number of qubits n.
+        n_measured (int): number of measured qubits m.
+
+    Returns:
+        tuple[ufloat, ufloat]: (polarization, process infidelity), where
+            e_F = (d^2 - 1) / d^2 * (1 - polarization) and d = 2^n.
+    """
+    by_pauli: dict[str, list[ufloat]] = {}
+    identity_fids = []
+    for key, f in fidelities.items():
+        pauli = key.partition(_MASK_SEPARATOR)[0]
+        if set(pauli) == {'I'}:
+            identity_fids.append(f)
+        else:
+            by_pauli.setdefault(pauli, []).append(f)
+
+    n_paulis = 4 ** (n_qubits - n_measured) * 2 ** n_measured
+    strata = []  # (number of pairs, mean decay)
+    if identity_fids:
+        strata.append((
+            2 ** n_measured - 1, sum(identity_fids) / len(identity_fids)
+        ))
+    if by_pauli:
+        pauli_means = [sum(fs) / len(fs) for fs in by_pauli.values()]
+        strata.append((
+            (n_paulis - 1) * 2 ** n_measured,
+            sum(pauli_means) / len(pauli_means),
+        ))
+
+    polarization = (
+        sum(size * mean for size, mean in strata)
+        / sum(size for size, _ in strata)
+    )
+    d = 2 ** n_qubits
+    e_F = (d**2 - 1) / d**2 * (1 - polarization)
+    return polarization, e_F
+
+
+def _cb_class(qpu: type[QPU]) -> type[QPU]:
+    """Build the qcal-native CB protocol class on top of a QPU class.
+
+    CB() instantiates this class directly. It is a separate factory so
+    that protocols built on CB (e.g. CER) can subclass it.
+
+    Args:
+        qpu (type[QPU]): QPU class to run the protocol on.
+
+    Returns:
+        type[QPU]: the CB protocol class, a subclass of qpu.
+    """
+
     class CB(qpu):
         """qcal-native CB protocol."""
 
@@ -2206,1145 +3363,4 @@ def CB(
             self.plot()
             self.final()
 
-    return CB(
-        config=config,
-        cycle_or_circuit=cycle_or_circuit,
-        circuit_depths=circuit_depths,
-        n_decays=n_decays,
-        n_randomizations=n_randomizations,
-        decompose_to_zxzxz=decompose_to_zxzxz,
-        include_ref_cycle=include_ref_cycle,
-        targeted_decays=targeted_decays,
-        analyze_subsystems=analyze_subsystems,
-        readout_correction=readout_correction,
-        **kwargs,
-    )
-
-
-def CB1(
-    qpu:                  QPU,
-    config:               Config,
-    cycle:                dict | trueq.Cycle,  # noqa: F821 # type: ignore
-    circuit_depths:       Iterable[int],
-    tq_config:            str | trueq.Config | None = None,  # noqa: F821 # type: ignore
-    n_circuits:           int = 30,
-    n_decays:             int = 20,
-    targeted_errors:      Iterable[str] | trueq.math.Weyls | None = None,  # noqa: F821 # type: ignore
-    twirl:                str | trueq.Twirl = "P",  # noqa: F821 # type: ignore
-    propogate_correction: bool = False,
-    compiled_pauli:       bool = True,
-    include_ref_cycle:    bool = False,
-    include_rcal:         bool = False,
-    **kwargs,
-) -> Callable:
-    """Cycle Benchmarking.
-
-    This is a True-Q protocol and requires a valid True-Q license.
-
-    Args:
-        qpu (QPU): custom QPU object.
-        config (Config): qcal Config object.
-        cycle (dict, trueq.Cycle): cycle (or subcircuit) to benchmark.
-        circuit_depths (Iterable[int]): a list of positive integers specifying
-            how many interleaved cycles of the target cycle and
-            random Pauli operators to generate, for example, [4, 16, 64].
-        tq_config (str | trueq.Config | None, optional): True-Q config yaml file
-            or config object. Defaults to None.
-        n_circuits (int, optional): the number of circuits for each circuit
-            depth. Defaults to 30.
-        n_decays (int, optional): an integer specifying the total number of
-            randomly  chosen Pauli decay strings used to measure the process
-            infidelity or the probability of each error. Defaults to 20.
-            Warning: Setting this value lower than min(20, 4 ** n_qubits - 1)
-            may result in a biased estimate of the process fidelity, and
-            setting this value lower than min(40, 4 ** n_qubits - 1) may result
-            in a biased estimate of the probability for non-identity errors.
-        targeted_errors (Iterable[str] | trueq.math.Weyls | None, optional): A
-            True-Q Weyls instance, where each row specifies an error to measure.
-            Defaults to None. The identity Pauli will always be added to the
-            list of errors (or be the sole target if None is the argument),
-            which corresponds to measuring the process fidelity of the cycle.
-            For convenience, a list of strings can be given, e.g. ["XII",
-            "ZZY"], which will be used to instantiate a Weyls object.
-        twirl (str | trueq.Twirl, optional): The Twirl to use in this protocol.
-            Defaults to 'P'. You can also specify a twirling group that will be
-            used to automatically instantiate a twirl based on the labels in
-            the given cycles.
-        propagate_correction (bool, optional): whether to propagate correction
-            gates to the end of the circuit or compile them into neighbouring
-            cycles. Defaults to False. Warning: this can result in arbitrary
-            multi-qubit gates at the end of the circuit!
-        compiled_pauli (bool, optional): whether or not to compile a random
-            Pauli gate for each qubit in the cycle preceding a measurement
-            operation. Defaults to True.
-        include_ref_cycle (bool, optional): whether to benchmark the reference
-            cycle for the qubits in the target cycle. Defaults to False. This
-            is useful when one wants to benchmark the process fidelity of the
-            interleaved cycle, as opposed to the dressed cycle.
-        include_rcal (bool, optional): whether to measure RCAL circuits in the
-            same circuit collection as the SRB circuit. Defaults to False. If
-            True, readout correction will be apply to the fit results
-            automatically.
-
-    Returns:
-        Callable: CB class instance.
-    """
-
-    class CB(qpu):
-        """True-Q CB protocol."""
-
-        def __init__(
-            self,
-            config:               Config,
-            cycle:                dict | trueq.Cycle,  # noqa: F821 # type: ignore
-            circuit_depths:       Iterable[int],
-            tq_config:            str | trueq.Config = None,  # noqa: F821 # type: ignore
-            n_circuits:           int = 30,
-            n_decays:             int = 20,
-            targeted_errors:      Iterable[str] | trueq.math.Weyls | None = None,  # noqa: F821 # type: ignore
-            twirl:                str | trueq.Twirl = "P",  # noqa: F821 # type: ignore
-            propogate_correction: bool = False,
-            compiled_pauli:       bool = True,
-            include_ref_cycle:    bool = False,
-            include_rcal:         bool = False,
-            **kwargs,
-        ) -> None:
-            from qcal.interface.trueq.compiler import TrueqCompiler
-            from qcal.interface.trueq.transpiler import TrueqTranspiler
-
-            try:
-                import trueq as tq
-                logger.info(f" True-Q version: {tq.__version__}")
-            except ImportError:
-                logger.warning(" Unable to import trueq!")
-
-            self._cycle = cycle
-            self._circuit_depths = circuit_depths
-            self._n_circuits = n_circuits
-            self._n_decays = n_decays
-            self._targeted_errors = targeted_errors
-            self._twirl = twirl
-            self._propagate_correction = propogate_correction
-            self._compiled_pauli = compiled_pauli
-            self._include_ref_cycle = include_ref_cycle
-            self._include_rcal = include_rcal
-
-            compiler = kwargs.get(
-                "compiler", TrueqCompiler(
-                    config if tq_config is None else tq_config
-                )
-            )
-            kwargs.pop("compiler", None)
-
-            transpiler = kwargs.get("transpiler", TrueqTranspiler())
-            kwargs.pop("transpiler", None)
-
-            qpu.__init__(
-                self, config=config, compiler=compiler, transpiler=transpiler,
-                **kwargs
-            )
-
-        def generate_circuits(self):
-            """Generate all True-Q CB circuits."""
-            logger.info(" Generating circuits from True-Q...")
-            import trueq as tq
-
-            self._circuits = tq.make_cb(
-                cycles=self._cycle,
-                n_random_cycles=self._circuit_depths,
-                n_circuits=self._n_circuits,
-                n_decays=self._n_decays,
-                targeted_errors=self._targeted_errors,
-                twirl=self._twirl,
-                propagate_correction=self._propagate_correction,
-                compiled_pauli=self._compiled_pauli,
-            )
-
-            if self._include_ref_cycle:
-                self._circuits += tq.make_cb(
-                    cycles=tq.Cycle({}),
-                    n_random_cycles=self._circuit_depths,
-                    n_circuits=self._n_circuits,
-                    n_decays=self._n_decays,
-                    targeted_errors=self._targeted_errors,
-                    twirl=self._twirl,
-                    compiled_pauli=self._compiled_pauli,
-                )
-
-            if self._include_rcal:
-                self._circuits += tq.make_rcal(self._circuits.labels)
-
-            self._circuits.shuffle()
-
-        def analyze(self):
-            """Analyze the CB results."""
-            logger.info(" Analyzing the results...")
-            import trueq as tq
-
-            print("")
-            if self._include_ref_cycle:
-                cycle_subset = self._circuits.subset(cycles=[(tq.Cycle({}),)])
-                ref_subset = self._circuits.subset(
-                    cycles=[
-                        (self._cycle,)
-                        if isinstance(self._cycle, tq.Cycle)
-                        else (tq.Cycle(self._cycle),)
-                    ]
-                )
-                try:
-                    print(cycle_subset.fit(analyze_dim=2))
-                    print(ref_subset.fit(analyze_dim=2))
-                    e_C, err = compute_cycle_infidelity1(
-                        cycle_subset, ref_subset
-                    )
-                    print(
-                        f"Bare cycle infidelity: e_C = {e_C} ({err})\n"
-                    )
-                except Exception:
-                    logger.warning(" Unable to fit the estimate collection!")
-
-            else:
-                try:
-                    print(self._circuits.fit(analyze_dim=2))
-                except Exception:
-                    logger.warning(" Unable to fit the estimate collection!")
-
-        def save(self):
-            """Save all circuits and data."""
-            clear_output(wait=True)
-            self._data_manager._exp_id += (
-                f"_CB1{''.join('Q' + str(q) for q in self._circuits.labels)}"
-            )
-            if Settings.save_data:
-                qpu.save(self)
-
-        def plot(self) -> None:
-            """Plot the CB fit results."""
-            # Plot the raw curves
-            ncols = 2 if self._include_ref_cycle else 1
-            figsize = (6 * ncols, 5)
-            fig, axes = plt.subplots(
-                1, ncols, figsize=figsize, layout="constrained"
-            )
-            self._circuits.plot.raw(axes=axes)
-            for i in range(ncols):
-                if ncols == 1:
-                    ax = axes
-                elif ncols == 2:
-                    ax = axes[i]
-                ax.set_title(ax.get_title(), fontsize=20)
-                ax.xaxis.get_label().set_fontsize(15)
-                ax.yaxis.get_label().set_fontsize(15)
-                ax.tick_params(axis="both", which="major", labelsize=12)
-                handles, labels = ax.get_legend_handles_labels()
-                ax.legend(handles[:5], labels[:5], fontsize=12)
-                # ax.legend(prop=dict(size=12))
-                ax.grid(True)
-
-            fig.set_tight_layout(True)
-            if Settings.save_data:
-                fig.savefig(
-                    self._data_manager._save_path + "CB_decays.png", dpi=300
-                )
-            plt.show()
-
-            # Plot the CB infidelities
-            nrows = 2 if self._include_ref_cycle else 1
-            figsize = (8, 5 * nrows)
-            fig, axes = plt.subplots(
-                nrows, 1, figsize=figsize, layout="constrained"
-            )
-            self._circuits.plot.compare_pauli_infidelities(axes=axes)
-            for i in range(nrows):
-                if nrows == 1:
-                    ax = axes
-                elif nrows == 2:
-                    ax = axes[i]
-                ax.set_title(ax.get_title(), fontsize=18)
-                ax.xaxis.get_label().set_fontsize(15)
-                ax.yaxis.get_label().set_fontsize(15)
-                ax.tick_params(axis="both", which="major", labelsize=12)
-                ax.legend(prop={"size": 12})
-                ax.grid(True)
-
-            fig.set_tight_layout(True)
-            if Settings.save_data:
-                fig.savefig(
-                    self._data_manager._save_path + "CB_infidelities.png",
-                    dpi=600
-                )
-                fig.savefig(
-                    self._data_manager._save_path + "CB_infidelities.pdf"
-                )
-                fig.savefig(
-                    self._data_manager._save_path + "CB_infidelities.svg"
-                )
-            plt.show()
-
-            if any(res.dim == 3 for res in self._circuits.results):
-                analyze_leakage(
-                    self._circuits, filename=self._data_manager._save_path
-                )
-
-        def final(self) -> None:
-            """Final benchmarking method."""
-            print(f"\nRuntime: {repr(self._runtime)[8:]}\n")
-
-        def run(self):
-            """Run all experimental methods and analyze results."""
-            self.generate_circuits()
-            qpu.run(self, self._circuits, auto_save=False)
-            self.save()
-            self.analyze()
-            self.plot()
-            self.final()
-
-    return CB(
-        qpu=qpu,
-        config=config,
-        cycle=cycle,
-        circuit_depths=circuit_depths,
-        tq_config=tq_config,
-        n_circuits=n_circuits,
-        n_decays=n_decays,
-        targeted_errors=targeted_errors,
-        twirl=twirl,
-        propogate_correction=propogate_correction,
-        compiled_pauli=compiled_pauli,
-        include_ref_cycle=include_ref_cycle,
-        include_rcal=include_rcal,
-        **kwargs,
-    )
-
-
-def SC(
-    qpu:                  QPU,
-    config:               Config,
-    cycle:                dict | trueq.Cycle,  # noqa: F821 # type: ignore
-    circuit_depths:       Iterable[int],
-    tq_config:            str | trueq.Config = None,  # noqa: F821 # type: ignore
-    n_circuits:           int = 30,
-    pauli_decays:         Iterable[str] | trueq.math.Weyls | None = None,  # noqa: F821 # type: ignore
-    twirl:                str | trueq.Twirl = "P",  # noqa: F821 # type: ignore
-    propogate_correction: bool = False,
-    compiled_pauli:       bool = True,
-    include_rcal:         bool = False,
-    **kwargs,
-) -> Callable:
-    """Stochastic Calibration.
-
-    SC is nearly identical to CB. The only difference is that in SC measurement
-    bases (specified as eigenbases of Pauli operators) are explicitly chosen
-    rather than randomly sampled. The measurement bases to be characterized
-    should be selected so that they anticommute with some error(s) which are of
-    concern so that the error(s) contribute(s) to the element of the process
-    matrix corresponding to the Pauli decay.
-
-    This is a True-Q protocol and requires a valid True-Q license.
-
-    Args:
-        qpu (QPU): custom QPU object.
-        config (Config): qcal Config object.
-        cycle (dict, trueq.Cycle): cycle (or subcircuit) to benchmark.
-        circuit_depths (Iterable[int]): iterable of positive integers
-            specifying how many interleaved cycles of the target cycle and
-            random Pauli operators to generate, for example, [4, 16, 64].
-        tq_config (str | trueq.Config, optional): True-Q config yaml file or
-            config object. Defaults to None.
-        n_circuits (int, optional): the number of circuits for each circuit
-            depth. Defaults to 30.
-        pauli_decays (Iterable[str] | trueq.math.Weyls | None, optional): A
-            True-Q Weyls instance, where the rows specify which elements of the
-            diagonalized error channel should be estimated. These should be
-            chosen to anticommute with the Hamiltonian terms of a known noise
-            source to be optimized. As a convenience, a list of strings can be
-            given, e.g. ["XII", "ZZY"], which will be used to instantiate a
-            Weyls object.
-        twirl (str | trueq.Twirl, optional): The Twirl to use in this protocol.
-            Defaults to 'P'. You can also specify a twirling group that will be
-            used to automatically instantiate a twirl based on the labels in
-            the given cycles.
-        propagate_correction (bool, optional): whether to propagate correction
-            gates to the end of the circuit or compile them into neighbouring
-            cycles. Defaults to False. Warning: this can result in arbitrary
-            multi-qubit gates at the end of the circuit!
-        compiled_pauli (bool, optional): whether or not to compile a random
-            Pauli gate for each qubit in the cycle preceding a measurement
-            operation. Defaults to True.
-        include_rcal (bool, optional): whether to measure RCAL circuits in the
-            same circuit collection as the SRB circuit. Defaults to False. If
-            True, readout correction will be apply to the fit results
-            automatically.
-
-    Returns:
-        Callable: SC class instance.
-    """
-
-    class SC(qpu):
-        """True-Q SC protocol."""
-
-        def __init__(
-            self,
-            config:               Config,
-            cycle:                dict | trueq.Cycle,  # noqa: F821 # type: ignore
-            circuit_depths:       Iterable[int],
-            tq_config:            str | trueq.Config = None,  # noqa: F821 # type: ignore
-            n_circuits:           int = 30,
-            pauli_decays:         Iterable[str] | trueq.math.Weyls | None = None,  # noqa: F821 # type: ignore
-            twirl:                str | trueq.Twirl = "P",  # noqa: F821 # type: ignore
-            propogate_correction: bool = False,
-            compiled_pauli:       bool = True,
-            include_rcal:         bool = False,
-            **kwargs,
-        ) -> None:
-            from qcal.interface.trueq.compiler import TrueqCompiler
-            from qcal.interface.trueq.transpiler import TrueqTranspiler
-
-            try:
-                import trueq as tq
-                logger.info(f" True-Q version: {tq.__version__}")
-            except ImportError:
-                logger.warning(" Unable to import trueq!")
-
-            self._cycle = cycle
-            self._circuit_depths = circuit_depths
-            self._n_circuits = n_circuits
-            self._pauli_decays = pauli_decays
-            self._twirl = twirl
-            self._propagate_correction = propogate_correction
-            self._compiled_pauli = compiled_pauli
-            self._include_rcal = include_rcal
-
-            compiler = kwargs.get(
-                "compiler", TrueqCompiler(
-                    config if tq_config is None else tq_config
-                )
-            )
-            kwargs.pop("compiler", None)
-
-            transpiler = kwargs.get("transpiler", TrueqTranspiler())
-            kwargs.pop("transpiler", None)
-
-            qpu.__init__(
-                self, config=config, compiler=compiler, transpiler=transpiler,
-                **kwargs
-            )
-
-        def generate_circuits(self):
-            """Generate all True-Q SC circuits."""
-            logger.info(" Generating circuits from True-Q...")
-            import trueq as tq
-
-            self._circuits = tq.make_sc(
-                cycles=self._cycle,
-                n_random_cycles=self._circuit_depths,
-                n_circuits=self._n_circuits,
-                pauli_decays=self._pauli_decays,
-                twirl=self._twirl,
-                propagate_correction=self._propagate_correction,
-                compiled_pauli=self._compiled_pauli,
-            )
-
-            if self._include_rcal:
-                self._circuits += tq.make_rcal(self._circuits.labels)
-
-            self._circuits.shuffle()
-
-        def analyze(self):
-            """Analyze the SC results."""
-            logger.info(" Analyzing the results...")
-
-            try:
-                print(self._circuits.fit(analyze_dim=2))
-            except Exception:
-                logger.warning(" Unable to fit the estimate collection!")
-
-        def save(self):
-            """Save all circuits and data."""
-            clear_output(wait=True)
-            self._data_manager._exp_id += (
-                f"_SC{''.join('Q' + str(q) for q in self._circuits.labels)}"
-            )
-            if Settings.save_data:
-                qpu.save(self)
-
-        def plot(self) -> None:
-            """Plot the SC fit results."""
-            # Plot the raw curves
-            ncols = 1
-            figsize = (6 * ncols, 5)
-            fig, axes = plt.subplots(
-                1, ncols, figsize=figsize, layout="constrained"
-            )
-            self._circuits.plot.raw(axes=axes)
-            for i in range(ncols):
-                if ncols == 1:
-                    ax = axes
-                elif ncols == 2:
-                    ax = axes[i]
-                ax.set_title(ax.get_title(), fontsize=20)
-                ax.xaxis.get_label().set_fontsize(15)
-                ax.yaxis.get_label().set_fontsize(15)
-                ax.tick_params(axis="both", which="major", labelsize=12)
-                handles, labels = ax.get_legend_handles_labels()
-                ax.legend(handles[:5], labels[:5], fontsize=12)
-                # ax.legend(prop=dict(size=12))
-                ax.grid(True)
-
-            fig.set_tight_layout(True)
-            if Settings.save_data:
-                fig.savefig(
-                    self._data_manager._save_path + "SC_decays.png", dpi=300
-                )
-            plt.show()
-
-            # Plot the SC infidelities
-            nrows = 1
-            figsize = (8, 5 * nrows)
-            fig, axes = plt.subplots(
-                nrows, 1, figsize=figsize, layout="constrained"
-            )
-            self._circuits.plot.compare_pauli_infidelities(axes=axes)
-            for i in range(nrows):
-                if nrows == 1:
-                    ax = axes
-                elif nrows == 2:
-                    ax = axes[i]
-                ax.set_title(ax.get_title(), fontsize=18)
-                ax.xaxis.get_label().set_fontsize(15)
-                ax.yaxis.get_label().set_fontsize(15)
-                ax.tick_params(axis="both", which="major", labelsize=12)
-                ax.legend(prop={"size": 12})
-                ax.grid(True)
-
-            fig.set_tight_layout(True)
-            if Settings.save_data:
-                fig.savefig(
-                    self._data_manager._save_path + "SC_infidelities.png",
-                    dpi=600
-                )
-                fig.savefig(
-                    self._data_manager._save_path + "SC_infidelities.pdf"
-                )
-                fig.savefig(
-                    self._data_manager._save_path + "SC_infidelities.svg"
-                )
-            plt.show()
-
-            if any(res.dim == 3 for res in self._circuits.results):
-                analyze_leakage(
-                    self._circuits, filename=self._data_manager._save_path
-                )
-
-        def final(self) -> None:
-            """Final benchmarking method."""
-            print(f"\nRuntime: {repr(self._runtime)[8:]}\n")
-
-        def run(self):
-            """Run all experimental methods and analyze results."""
-            self.generate_circuits()
-            qpu.run(self, self._circuits, auto_save=False)
-            self.save()
-            self.analyze()
-            self.plot()
-            self.final()
-
-    return SC(
-        qpu=qpu,
-        config=config,
-        cycle=cycle,
-        circuit_depths=circuit_depths,
-        tq_config=tq_config,
-        n_circuits=n_circuits,
-        pauli_decays=pauli_decays,
-        twirl=twirl,
-        propogate_correction=propogate_correction,
-        compiled_pauli=compiled_pauli,
-        include_rcal=include_rcal,
-        **kwargs,
-    )
-
-
-def _mean_sem(evs: list[float]) -> ufloat:
-    """Mean ± SEM of a list of signed expectation values.
-
-    Args:
-        evs (list[float]): signed expectation values from repeated
-            randomizations of the same (Pauli, depth) pair.
-
-    Returns:
-        ufloat: ufloat(nan, nan) if evs is empty; ufloat(mean, 0) if
-            there is exactly one value; otherwise ufloat(mean, SEM).
-    """
-    if not evs:
-        return ufloat(np.nan, np.nan)
-    mean = float(np.mean(evs))
-    sem = (
-        float(np.std(evs, ddof=1)) / np.sqrt(len(evs))
-        if len(evs) > 1 else 0.0
-    )
-    return ufloat(mean, sem)
-
-
-def _decay_array(
-    circuit_depths: Sequence[int],
-    evs_by_depth:   dict[int, list[float]],
-) -> np.ndarray:
-    """Build a per-depth decay array of ufloats (mean ± SEM).
-
-    Args:
-        circuit_depths (Sequence[int]): depths, in output order.
-        evs_by_depth (dict[int, list[float]]): depth to list of signed
-            EVs from repeated randomizations; a missing depth is
-            treated as having no data.
-
-    Returns:
-        np.ndarray: 1D array of ufloats, one per entry of
-            circuit_depths, in the same order.
-    """
-    return np.array([
-        _mean_sem(evs_by_depth.get(depth, [])) for depth in circuit_depths
-    ])
-
-
-def _fit_decay_curve(
-    depths:     np.ndarray,
-    decay:      np.ndarray,
-    label:      str,
-    experiment: str,
-) -> tuple[FitExponential | None, ufloat | None]:
-    """Fit EV(d) = A * f^d (offset fixed to 0) to a decay curve.
-
-    Args:
-        depths (np.ndarray): circuit depths (float array).
-        decay (np.ndarray): ufloat array of EV(d), same length/order as
-            depths; NaN entries are dropped before fitting.
-        label (str): human-readable identifier for warning messages,
-            e.g. "Pauli XYI" or "subsystem (1, 2) pattern 'IXII'".
-        experiment (str): experiment name, for warning messages.
-
-    Returns:
-        tuple[FitExponential | None, ufloat | None]: (fit, fidelity) on
-            success, where fidelity = exp(-b); (None, None) if there
-            wasn't enough valid data, the fit failed, or its
-            uncertainty couldn't be estimated (a warning is logged for
-            whichever case applies).
-    """
-    evs_arr = unumpy.nominal_values(decay)
-    sems = unumpy.std_devs(decay)
-    valid = ~np.isnan(evs_arr)
-    if valid.sum() < 2:
-        logger.warning(f" Not enough data for {label} ({experiment}).")
-        return None, None
-
-    fit = FitExponential()
-    params = fit.model.make_params(a=1.0, b=0.01, c=0)
-    params['c'].vary = False
-    # Weight each depth by 1/SEM and take the parameter uncertainty
-    # directly from the SEMs (scale_covar=False), rather than from the
-    # residual scatter about the fit, which is meaningless with few
-    # depths (exactly zero with two). Without a usable SEM at every
-    # depth (e.g. a single randomization), fall back to an unweighted
-    # fit with residual-scaled uncertainties.
-    valid_sems = sems[valid]
-    if np.all(np.isfinite(valid_sems)) and np.all(valid_sems > 0):
-        fit.fit(
-            depths[valid], evs_arr[valid], params=params,
-            weights=1 / valid_sems, scale_covar=False,
-        )
-    else:
-        logger.warning(
-            f" Missing SEM for {label} ({experiment}); fitting "
-            "unweighted, so the fidelity uncertainty is estimated "
-            "from the fit residuals and may be unreliable."
-        )
-        fit.fit(depths[valid], evs_arr[valid], params=params)
-    if not fit.fit_success:
-        logger.warning(f" Fit failed for {label} ({experiment}).")
-        return None, None
-
-    b = fit.fit_params['b']
-    if b.stderr is None:
-        logger.warning(
-            f" Unable to estimate fit uncertainty for {label} "
-            f"({experiment})."
-        )
-        return None, None
-
-    return fit, uexp(-ufloat(b.value, b.stderr))
-
-
-def _polarization_and_infidelity(
-    fidelities: list[ufloat],
-    n_qubits:   int,
-) -> tuple[ufloat, ufloat]:
-    """Average a list of Pauli fidelities into a polarization, and
-    convert that to a process infidelity.
-
-    Args:
-        fidelities (list[ufloat]): per-Pauli fidelities to average.
-        n_qubits (int): number of qubits the average is over.
-
-    Returns:
-        tuple[ufloat, ufloat]: (polarization, process infidelity),
-            where e_F = (d^2 - 1) / d^2 * (1 - polarization) and
-            d = 2**n_qubits.
-    """
-    polarization = sum(fidelities) / len(fidelities)
-    d = 2 ** n_qubits
-    e_F = (d**2 - 1) / d**2 * (1 - polarization)
-    return polarization, e_F
-
-
-def _propagate_sign(
-    decay_pauli:      PauliString,
-    twirl_paulis:     list[PauliString],
-    cycle_or_circuit: Cycle | Circuit,
-    depth:            int,
-) -> int:
-    """Determine the ±1 eigenstate sign after ideal evolution.
-
-    In the Heisenberg picture, the measurement observable S is propagated
-    backward through the circuit. Each application of the cycle G
-    transforms S → G†SG, so twirl layer i (0-indexed; i = 0 is the
-    leading twirl, before the first cycle application) sees the effective
-    Pauli (G†)^(depth - i) S G^(depth - i).
-
-    Since G is Clifford, it permutes the Pauli strings, so S lies on a
-    finite orbit S, G(S), G²(S), ... (with G(S) = GSG†) of some period p,
-    and G† steps backward along it. The effective Pauli at twirl i is
-    therefore orbit[(i - depth) % p]. Conjugation signs are not tracked:
-    since G^depth ∝ I, they multiply to +1 over the whole circuit.
-
-    The sign flips whenever the effective Pauli and the twirl anticommute
-    (odd number of qubit positions where both are non-identity and differ).
-
-    Args:
-        decay_pauli (PauliString): the Pauli decay string, ordered by
-            `cycle_or_circuit.qubits`, e.g. ('X', 'Z', 'I').
-        twirl_paulis (list[PauliString]): all d+1 Pauli twirl layers.
-        cycle_or_circuit (Cycle | Circuit): the benchmarked cycle or
-            circuit.
-        depth (int): number of cycle applications d.
-
-    Returns:
-        int: +1 or -1.
-    """
-    orbit = _pauli_orbit(tuple(decay_pauli), cycle_or_circuit)
-    period = len(orbit)
-
-    sign = 1
-    for i, twirl in enumerate(twirl_paulis):
-        effective = orbit[(i - depth) % period]
-        n_anticommuting = sum(
-            1
-            for p, q in zip(effective, twirl, strict=True)
-            if p != 'I' and q != 'I' and p != q
-        )
-        if n_anticommuting % 2 == 1:
-            sign *= -1
-    return sign
-
-
-@lru_cache(maxsize=None)
-def _pauli_orbit(
-    decay_pauli:      PauliString,
-    cycle_or_circuit: Cycle | Circuit,
-) -> tuple[PauliString, ...]:
-    """Orbit of a Pauli string under conjugation by a Clifford.
-
-    Cached, since the orbit depends only on the Pauli and the cycle, but
-    is needed for every depth, randomization, and subsystem.
-
-    Args:
-        decay_pauli (PauliString): the starting Pauli string, ordered by
-            `cycle_or_circuit.qubits`.
-        cycle_or_circuit (Cycle | Circuit): the Clifford cycle or circuit.
-
-    Returns:
-        tuple[PauliString, ...]: S, G(S), G²(S), ... up to (excluding) the
-            return to S, where G(S) = GSG†.
-    """
-    orbit = [decay_pauli]
-    while True:
-        next_pauli, _ = conjugate_pauli(orbit[-1], cycle_or_circuit)
-        if next_pauli == decay_pauli:
-            break
-        orbit.append(next_pauli)
-    return tuple(orbit)
-
-
-def _decay_label(
-    pauli: str, has_fit: bool, f_p: ufloat | None
-) -> str:
-    """Legend label for one Pauli decay.
-
-    Args:
-        pauli (str): the Pauli string (possibly abbreviated).
-        has_fit (bool): whether the decay was fit successfully.
-        f_p (ufloat | None): the fitted Pauli fidelity, if any.
-
-    Returns:
-        str: 'P: f=0.9876 (0.0012)' when fit with a fidelity, 'P: Fit'
-            when fit without one, and 'P' otherwise.
-    """
-    if not has_fit:
-        return pauli
-    if f_p is None:
-        return f'{pauli}: Fit'
-    return f'{pauli}: f={f_p.n:.4f} ({f_p.s:.4f})'
-
-
-def _abbreviate_pauli(
-    pauli: str, max_len: int = 9, n_keep: int = 3
-) -> str:
-    """Shorten a long Pauli string by eliding its middle.
-
-    A key that includes the MCM outcomes ('<Pauli>:<mask>', see
-    CB.pauli_decays) has its Pauli and mask shortened separately, so
-    the separator and both ends of each survive.
-
-    Example:
-        >>> _abbreviate_pauli('XYIZZIXZXY')
-        'XYI...ZXY'
-        >>> _abbreviate_pauli('IIIXX')
-        'IIIXX'
-        >>> _abbreviate_pauli('IIIXX:ZIIII')
-        'IIIXX:ZIIII'
-        >>> _abbreviate_pauli('XYIZZIXZXY:ZIIIIIIIIZ')
-        'XYI...ZXY:ZII...IIZ'
-
-    Args:
-        pauli (str): the Pauli string, or a '<Pauli>:<mask>' key.
-        max_len (int, optional): Pauli strings (and masks) at most this
-            long are returned unchanged. Defaults to 9.
-        n_keep (int, optional): number of characters kept at each end.
-            Defaults to 3.
-
-    Returns:
-        str: the (possibly abbreviated) Pauli string or key.
-    """
-    if _MASK_SEPARATOR in pauli:
-        return _MASK_SEPARATOR.join(
-            _abbreviate_pauli(part, max_len, n_keep)
-            for part in pauli.split(_MASK_SEPARATOR)
-        )
-    if len(pauli) <= max_len:
-        return pauli
-    return f'{pauli[:n_keep]}...{pauli[-n_keep:]}'
-
-
-def _truncate_legend(
-    handles: list, labels: list[str], max_entries: int = 24
-) -> tuple[list, list[str]]:
-    """Keep only the first and last legend entries, with a vertical
-    ellipsis between them, when there are too many to list.
-
-    Args:
-        handles (list): legend handles.
-        labels (list[str]): legend labels, one per handle.
-        max_entries (int, optional): maximum number of real entries to
-            show. Defaults to 24.
-
-    Returns:
-        tuple[list, list[str]]: the (possibly truncated) handles and
-            labels.
-    """
-    if len(handles) <= max_entries:
-        return handles, labels
-    n_head = (max_entries + 1) // 2
-    n_tail = max_entries - n_head
-    spacer = Line2D([], [], linestyle='none', marker='none')
-    return (
-        handles[:n_head] + [spacer] + handles[-n_tail:],
-        labels[:n_head]
-        + [f'⋮ ({len(handles) - max_entries} more)']
-        + labels[-n_tail:],
-    )
-
-
-def _mcm_layout(
-    cycle_or_circuit: Cycle | Circuit,
-) -> tuple[tuple[tuple[int, ...], ...] | None, str]:
-    """Measurement cycles of one application of a cycle or circuit.
-
-    The MCM outcomes can only be analyzed (see CB.analyze) if the
-    mid-circuit measurements form an MCM layer in the sense of
-    arXiv:2406.09299: every measurement is a computational-basis
-    measurement without feedforward, each measured qubit is measured
-    once per application of cycle_or_circuit, and no other gate acts on
-    a measured qubit (other than identities).
-
-    Args:
-        cycle_or_circuit (Cycle | Circuit): the benchmarked cycle or
-            circuit.
-
-    Returns:
-        tuple[tuple[tuple[int, ...], ...] | None, str]: (the sorted
-            qubits measured in each measurement cycle, in order, and an
-            empty string) if the layer is supported, or (None, the
-            reason why not) otherwise. A cycle or circuit without
-            measurements gives an empty layout.
-    """
-    cycles = (
-        [cycle_or_circuit] if isinstance(cycle_or_circuit, Cycle)
-        else [c for c in cycle_or_circuit.cycles if not c.is_barrier]
-    )
-
-    layout = []
-    measured: set[int] = set()
-    for cycle in cycles:
-        reads = []
-        for gate in cycle.gates:
-            if not gate.is_measurement:
-                continue
-            basis = str(gate.params.get('basis', 'Z')).upper()
-            if basis not in ('Z', '+Z'):
-                return None, (
-                    f"the MCM on qubit(s) {gate.qubits} is in the "
-                    f"'{basis}' basis, not the Z basis"
-                )
-            if gate.params.get('apply'):
-                return None, (
-                    f"the MCM on qubit(s) {gate.qubits} has conditional "
-                    "feedforward"
-                )
-            reads.extend(gate.qubits)
-        if reads:
-            if measured & set(reads) or len(set(reads)) != len(reads):
-                return None, (
-                    "a qubit is measured more than once per application "
-                    "of cycle_or_circuit"
-                )
-            measured.update(reads)
-            layout.append(tuple(sorted(reads)))
-
-    for cycle in cycles:
-        for gate in cycle.gates:
-            if (
-                not gate.is_measurement
-                and measured & set(gate.qubits)
-                and not gate.is_identity
-            ):
-                return None, (
-                    f"the gate {gate.name} acts on measured qubit(s) "
-                    f"{tuple(measured & set(gate.qubits))}"
-                )
-    return tuple(layout), ''
-
-
-def _mcm_shot_data(
-    per_shot_results:  PerShotResults,
-    qubits:            tuple[int, ...],
-    layout:            tuple[tuple[int, ...], ...],
-    twirl_strings:     list[str],
-    depth:             int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Per-shot final outcomes and MCM error parities of a CB circuit.
-
-    The circuit applies cycle_or_circuit `depth` times, the i-th
-    application (0-indexed) preceded by the twirls twirl_strings[0..i].
-    Each measured qubit starts in |0> and only Paulis and measurements
-    act on it, so its ideal MCM outcome in the i-th application is the
-    parity of the number of X or Y twirls on it up to then. Each MCM
-    outcome is XORed with its ideal value, and these are XORed over all
-    applications for each measured qubit.
-
-    Args:
-        per_shot_results (PerShotResults): the circuit's per-shot
-            results.
-        qubits (tuple[int, ...]): the CB qubits, in bitstring order.
-        layout (tuple[tuple[int, ...], ...]): qubits measured in each
-            measurement cycle of one application (see _mcm_layout).
-        twirl_strings (list[str]): the circuit's d+1 joined twirl
-            strings, ordered by qubits.
-        depth (int): number of applications of cycle_or_circuit.
-
-    Returns:
-        tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]: (final,
-            final_leaked, mcm, mcm_leaked), each of shape (n_shots,
-            n_qubits) with columns ordered by qubits. final holds the
-            final outcomes, mcm the XOR over applications of each MCM
-            outcome with its ideal value (0 for unmeasured qubits), and
-            final_leaked/mcm_leaked whether that outcome (or any MCM
-            outcome of that qubit) is not 0 or 1.
-
-    Raises:
-        ValueError: if the per-shot results don't have the measurement
-            cycles expected from layout and depth.
-    """
-    position = {q: i for i, q in enumerate(qubits)}
-    cycle_columns: dict[int, dict[int, int]] = {}
-    for col, (cycle, q) in enumerate(per_shot_results.columns):
-        cycle_columns.setdefault(cycle, {})[q] = col
-    cycles = [cycle_columns[c] for c in sorted(cycle_columns)]
-
-    n_mcm_cycles = depth * len(layout)
-    if len(cycles) != n_mcm_cycles + 1:
-        raise ValueError(
-            f"Expected {n_mcm_cycles + 1} measurement cycles in the "
-            f"per-shot results of a depth-{depth} circuit, got "
-            f"{len(cycles)}."
-        )
-    if set(cycles[-1]) != set(qubits):
-        raise ValueError(
-            f"The final measurement cycle measures qubits "
-            f"{sorted(cycles[-1])}, but CB measures {list(qubits)}."
-        )
-
-    outcomes = np.asarray(per_shot_results.outcomes)
-    n_shots = outcomes.shape[0]
-    final = np.column_stack([outcomes[:, cycles[-1][q]] for q in qubits])
-    final_leaked = final > 1
-
-    mcm = np.zeros((n_shots, len(qubits)), dtype=np.int64)
-    mcm_leaked = np.zeros((n_shots, len(qubits)), dtype=bool)
-    for j in range(n_mcm_cycles):
-        application, k = divmod(j, len(layout))
-        if set(cycles[j]) != set(layout[k]):
-            raise ValueError(
-                f"Measurement cycle {j} measures qubits "
-                f"{sorted(cycles[j])}, but expected {list(layout[k])}."
-            )
-        for q in layout[k]:
-            i = position[q]
-            ideal = sum(
-                twirl[i] in ('X', 'Y')
-                for twirl in twirl_strings[:application + 1]
-            ) % 2
-            reads = outcomes[:, cycles[j][q]].astype(np.int64)
-            mcm_leaked[:, i] |= reads > 1
-            mcm[:, i] ^= (reads ^ ideal) & 1
-    return final, final_leaked, mcm, mcm_leaked
-
-
-def _mcm_parity_ev(
-    data:            tuple[np.ndarray, ...],
-    final_positions: tuple[int, ...],
-    mcm_positions:   tuple[int, ...],
-) -> float:
-    """Expectation value of a final parity times an MCM error parity.
-
-    Shots in which any of the outcomes involved leaked are discarded.
-
-    Args:
-        data (tuple[np.ndarray, ...]): output of _mcm_shot_data.
-        final_positions (tuple[int, ...]): positions of the final
-            outcomes in the parity.
-        mcm_positions (tuple[int, ...]): positions of the measured
-            qubits whose MCM error parities are included.
-
-    Returns:
-        float: unsigned expectation value, or NaN if every shot was
-            discarded.
-    """
-    final, final_leaked, mcm, mcm_leaked = data
-    fp, mp = list(final_positions), list(mcm_positions)
-    parity = (final[:, fp].sum(axis=1) + mcm[:, mp].sum(axis=1)) % 2
-    valid = ~(final_leaked[:, fp].any(axis=1) | mcm_leaked[:, mp].any(axis=1))
-    if not valid.any():
-        return np.nan
-    return float(np.mean(1 - 2 * parity[valid]))
-
-
-def _nonzero_masks(
-    measured_positions: Sequence[int], n_qubits: int
-) -> list[tuple[str, tuple[int, ...]]]:
-    """Every nonzero mask over a set of measured qubits.
-
-    Args:
-        measured_positions (Sequence[int]): positions of the measured
-            qubits.
-        n_qubits (int): length of each mask string.
-
-    Returns:
-        list[tuple[str, tuple[int, ...]]]: (mask string, positions in
-            the mask) for every nonempty subset of measured_positions,
-            where the mask string has 'Z' at those positions and 'I'
-            elsewhere, e.g. ('ZI', (0,)).
-    """
-    masks = []
-    for k in range(1, len(measured_positions) + 1):
-        for positions in itertools.combinations(measured_positions, k):
-            mask = ''.join(
-                'Z' if i in positions else 'I' for i in range(n_qubits)
-            )
-            masks.append((mask, positions))
-    return masks
-
-
-def _mask_key(pauli: str, mask: str) -> str:
-    """Key of a decay that includes the MCM outcomes, e.g. 'IX:ZI'.
-
-    Args:
-        pauli (str): Pauli measured at the end of the circuit.
-        mask (str): 'Z' on every measured qubit whose MCM outcomes are
-            included in the parity, and 'I' elsewhere.
-
-    Returns:
-        str: '<pauli>:<mask>'.
-    """
-    return f'{pauli}{_MASK_SEPARATOR}{mask}'
-
-
-def _mcm_polarization_and_infidelity(
-    fidelities:  dict[str, ufloat],
-    n_qubits:    int,
-    n_measured:  int,
-) -> tuple[ufloat, ufloat]:
-    """Polarization and process infidelity of a layer with MCMs.
-
-    By arXiv:2406.09299 (Eqs. 13, 17), the process fidelity of the
-    (randomly compiled) MCM layer is the average of the decays r_(P, t)
-    over every final Pauli P (I or Z on the n_measured measured qubits,
-    any Pauli on the rest) and every MCM mask t, so 4^n_qubits pairs,
-    with r_(I, 0) = 1. The decays with t = 0, keyed by P, are the
-    ordinary CB decays, which ignore the MCM outcomes; the rest, keyed
-    by '<P>:<t>' (see _mask_key), include them.
-
-    The final Paulis are a uniform sample, so the average is estimated
-    in two strata: the 2^m - 1 pairs with P = I and t != 0, estimated by
-    their mean, and the (N - 1) 2^m pairs with P != I, estimated by the
-    mean over sampled P of each P's mean over t, where N = 4^(n - m)
-    2^m is the number of final Paulis. This is exact if every P was
-    sampled.
-
-    Args:
-        fidelities (dict[str, ufloat]): fidelity of each decay, keyed by
-            P (for t = 0) or '<P>:<t>' (for t != 0).
-        n_qubits (int): number of qubits n.
-        n_measured (int): number of measured qubits m.
-
-    Returns:
-        tuple[ufloat, ufloat]: (polarization, process infidelity), where
-            e_F = (d^2 - 1) / d^2 * (1 - polarization) and d = 2^n.
-    """
-    by_pauli: dict[str, list[ufloat]] = {}
-    identity_fids = []
-    for key, f in fidelities.items():
-        pauli = key.partition(_MASK_SEPARATOR)[0]
-        if set(pauli) == {'I'}:
-            identity_fids.append(f)
-        else:
-            by_pauli.setdefault(pauli, []).append(f)
-
-    n_paulis = 4 ** (n_qubits - n_measured) * 2 ** n_measured
-    strata = []  # (number of pairs, mean decay)
-    if identity_fids:
-        strata.append((
-            2 ** n_measured - 1, sum(identity_fids) / len(identity_fids)
-        ))
-    if by_pauli:
-        pauli_means = [sum(fs) / len(fs) for fs in by_pauli.values()]
-        strata.append((
-            (n_paulis - 1) * 2 ** n_measured,
-            sum(pauli_means) / len(pauli_means),
-        ))
-
-    polarization = (
-        sum(size * mean for size, mean in strata)
-        / sum(size for size, _ in strata)
-    )
-    d = 2 ** n_qubits
-    e_F = (d**2 - 1) / d**2 * (1 - polarization)
-    return polarization, e_F
+    return CB
