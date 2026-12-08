@@ -981,9 +981,18 @@ class TestQPReadoutCorrectionDense:
     def test_non_convergence_warns(self, caplog):
         p = _independent_error_dist([0.2, 0.2, 0.2])
         qp_readout_correction(
-            _xor_shift(p, '101'), p, order=1, max_iterations=1, tol=0.
+            _xor_shift(p, '101'), p, order=1, max_iterations=2, tol=0.
         )
         assert 'did not converge' in caplog.text
+
+    def test_single_iteration_does_not_warn(self, caplog):
+        # One global correction was requested, so convergence is not
+        # expected and nothing is logged.
+        p = _independent_error_dist([0.2, 0.2, 0.25])
+        qp_readout_correction(
+            _xor_shift(p, '101'), p, order=1, max_iterations=1, tol=0.
+        )
+        assert 'did not converge' not in caplog.text
 
     def test_low_all_zero_probability_raises(self):
         p = _independent_error_dist([0.3, 0.3])
@@ -1051,6 +1060,35 @@ class TestApplyQPReadoutCorrection:
         results.apply_readout_correction(_single_qubit_cmat(C0))
         assert results.rr_char_results is None
         assert results.confusion_matrix is not None
+
+    @pytest.mark.parametrize('n, expected', [(20, 10), (21, 1)])
+    def test_default_iterations_depend_on_bitstring_length(
+        self, monkeypatch, n, expected
+    ):
+        # Repeated global corrections are cheap for the dense method (up
+        # to 20 bits) but can exhaust memory for the sparse method.
+        calls = []
+
+        def fake(results, rr_char_results, **kwargs):
+            calls.append(kwargs)
+            return {'0' * n: 1}
+
+        monkeypatch.setattr(results_module, 'qp_readout_correction', fake)
+        Results({'0' * n: 1}, rr_char_results={'0' * n: 1})
+        assert calls[0]['max_iterations'] == expected
+        assert calls[0]['threshold'] == 1e-5
+
+    def test_explicit_iterations_override_default(self, monkeypatch):
+        calls = []
+
+        def fake(results, rr_char_results, **kwargs):
+            calls.append(kwargs)
+            return {'0' * 21: 1}
+
+        monkeypatch.setattr(results_module, 'qp_readout_correction', fake)
+        results = Results({'0' * 21: 1})
+        results.apply_qp_readout_correction({'0' * 21: 1}, max_iterations=5)
+        assert calls[0]['max_iterations'] == 5
 
     def test_forwards_order_and_iterations(self):
         p = _independent_error_dist([0.02, 0.05, 0.1])

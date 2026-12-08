@@ -427,9 +427,9 @@ class Results:
         rr_char_results: Results | Dict,
         order:           int = 2,
         clip_to_zero:    bool = True,
-        threshold:       float = 1e-8,
+        threshold:       float = 1e-5,
         partitions:      Sequence[Sequence[Sequence[int]]] | None = None,
-        max_iterations:  int = 10,
+        max_iterations:  int | None = None,
         tol:             float = 1e-3,
     ) -> None:
         """Apply quasi-probabilistic readout correction (QPRC).
@@ -446,17 +446,23 @@ class Results:
                 counts to zero. Defaults to True.
             threshold (float, optional): quasi-probabilities with magnitude
                 less than or equal to this value are discarded when
-                constructing the inverse. Defaults to 1e-8.
+                constructing the inverse. Defaults to 1e-5.
             partitions (Sequence[Sequence[Sequence[int]]] | None, optional):
                 levels of disjoint partitions of bitstring indices over
                 which to correct before the global correction. If None,
                 partitions are only used if p_0 <= 1/2. Defaults to None.
-            max_iterations (int, optional): maximum number of global
-                corrections. Defaults to 10.
+            max_iterations (int | None, optional): maximum number of global
+                corrections. Defaults to None. If None, 10 for bitstrings of at
+                most 20 bits (where extra corrections are cheap) and 1
+                otherwise.
             tol (float, optional): L1 distance between the residual error
                 quasi-distribution and the identity below which no further
-                global corrections are performed. Defaults to 1e-3.
+                global corrections are performed. Not used if
+                ``max_iterations`` is 1. Defaults to 1e-3.
         """
+        if max_iterations is None:
+            max_iterations = 10 if self.n_qudits <= _DENSE_MAX_BITS else 1
+
         # Always correct the raw results so that repeated calls do not
         # compound the correction
         self._results = copy.deepcopy(self.__raw_results)
@@ -1141,8 +1147,8 @@ def qp_readout_correction(
             1, 2, 4, ... of adjacent indices are used. Defaults to None.
         max_iterations (int, optional): maximum number of global
             corrections. A warning is logged if the residual error has not
-            converged to within ``tol`` after this many. Use 1 for a single
-            global correction. Defaults to 10.
+            converged to within ``tol`` after this many, unless this is 1
+            (a single global correction). Defaults to 10.
         tol (float, optional): L1 distance between the residual error
             quasi-distribution and the identity below which no further
             global corrections are performed. Defaults to 1e-3.
@@ -1869,11 +1875,16 @@ def _warn_not_converged(
 ) -> None:
     """Log that the global QPRC corrections did not converge.
 
+    Nothing is logged if ``max_iterations`` is 1, since a single global
+    correction was then requested and convergence is not expected.
+
     Args:
         max_iterations (int): maximum number of global corrections.
         residual (float): final residual error.
         tol (float): target residual error.
     """
+    if max_iterations == 1:
+        return
     logger.warning(
         f' QP readout correction did not converge after {max_iterations}'
         f' iteration(s): residual error = {residual:.2e} > {tol:.2e}.'
