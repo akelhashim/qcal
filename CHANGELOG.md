@@ -209,6 +209,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- CB no longer drops Pauli decays that measure exactly ±1 in every
+  randomization (e.g. Paulis acting only on noiseless gates). Their
+  spread across randomizations is 0, which left the fit without an
+  uncertainty, so they were discarded and the reported (subsystem)
+  infidelity was biased high, or the subsystem was missing entirely.
+  Such a depth now gets the shot-noise standard error of its mean, and
+  the decay is fit with an uncertainty. With a single randomization,
+  a depth's uncertainty in `pauli_decays` is now `nan` (unknown)
+  instead of 0, which also removes the `uncertainties` "std_dev==0"
+  warnings.
 - GST with `Settings.save_data` no longer crashes when pyGSTi fails to
   write its HTML report (e.g. pyGSTi 0.9.14.3 raises in
   `tools/rbtheory.py` with NumPy 2.4). The error is logged, and the

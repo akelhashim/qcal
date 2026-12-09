@@ -52,6 +52,7 @@ from qcal.benchmarking.cb import (
     _mean_sem,
     _polarization_and_infidelity,
     _propagate_sign,
+    _shot_noise_sem,
     compute_cycle_infidelity,
     compute_cycle_infidelity1,
 )
@@ -172,25 +173,64 @@ class TestComputeCycleInfidelity1:
 class TestMeanSem:
 
     def test_empty_is_nan(self):
-        m = _mean_sem([])
+        m = _mean_sem([], n_shots=1000)
         assert np.isnan(m.n)
         assert np.isnan(m.s)
 
-    def test_single_value_has_zero_error(self):
-        m = _mean_sem([0.7])
-        assert (m.n, m.s) == (0.7, 0.0)
+    def test_single_value_has_unknown_error(self):
+        # One randomization: no spread to estimate the error from
+        m = _mean_sem([0.7], n_shots=1000)
+        assert m.n == 0.7
+        assert np.isnan(m.s)
 
     def test_mean_and_standard_error(self):
         # std(ddof=1) of [1, 3] is sqrt(2); SEM = sqrt(2) / sqrt(2).
-        m = _mean_sem([1.0, 3.0])
+        m = _mean_sem([1.0, 3.0], n_shots=1000)
         assert m.n == pytest.approx(2.0)
         assert m.s == pytest.approx(1.0)
+
+    def test_identical_values_get_the_shot_noise_error(self):
+        # Two randomizations that both measured exactly 1.0: the
+        # spread is 0, so the error is the shot-noise SEM of all
+        # 2 x 1000 shots.
+        m = _mean_sem([1.0, 1.0], n_shots=1000)
+        assert m.n == 1.0
+        assert m.s == pytest.approx(_shot_noise_sem(1.0, 2000))
+        assert m.s > 0
+
+    def test_spread_larger_than_shot_noise_is_kept(self):
+        # A spread of 0.1 is far above the ~0.02 shot noise of
+        # 2 x 1000 shots
+        m = _mean_sem([0.2, 0.4], n_shots=1000)
+        assert m.s == pytest.approx(0.1)
+
+
+class TestShotNoiseSem:
+
+    def test_zero_ev_is_the_binomial_sem(self):
+        # Parities of 0 mean are +-1 with equal probability: SEM =
+        # 1 / sqrt(n_shots), up to the pseudo-counts
+        assert _shot_noise_sem(0.0, 10_000) == pytest.approx(
+            0.01, rel=1e-3
+        )
+
+    def test_ev_of_one_is_small_but_not_zero(self):
+        # With one pseudo-count per outcome, about 2 / n_shots
+        assert _shot_noise_sem(1.0, 1000) == pytest.approx(
+            2 / 1000, rel=0.01
+        )
+
+    def test_ev_beyond_one_is_clipped(self):
+        # e.g. after readout correction
+        assert _shot_noise_sem(1.05, 1000) == _shot_noise_sem(1.0, 1000)
 
 
 class TestDecayArray:
 
     def test_order_follows_depths_and_missing_depth_is_nan(self):
-        arr = _decay_array([1, 2, 4], {4: [0.5, 0.7], 1: [0.9]})
+        arr = _decay_array(
+            [1, 2, 4], {4: [0.5, 0.7], 1: [0.9]}, n_shots=1000
+        )
         nominal = unumpy.nominal_values(arr)
         assert nominal[0] == pytest.approx(0.9)
         assert np.isnan(nominal[1])
@@ -209,6 +249,20 @@ class TestFitDecayCurve:
 
         assert isinstance(fit, FitExponential)
         assert f.n == pytest.approx(0.97, abs=5 * f.s + 1e-4)
+        assert 0 < f.s < 1e-3
+
+    def test_perfect_decay_is_fit_with_an_uncertainty(self):
+        # A noiseless Pauli: exactly 1 at every depth, with the
+        # shot-noise SEM of 1000 shots. lmfit reports no error bars
+        # for an exact fit, so the uncertainty is computed directly.
+        depths = np.array([2., 4., 8.])
+        sem = _shot_noise_sem(1.0, 1000)
+        decay = np.array([ufloat(1.0, sem)] * 3)
+
+        fit, f = _fit_decay_curve(depths, decay, 'Pauli X', 'interleaved')
+
+        assert fit is not None
+        assert f.n == pytest.approx(1.0, abs=1e-9)
         assert 0 < f.s < 1e-3
 
     def test_nan_entries_are_dropped_before_fitting(self):

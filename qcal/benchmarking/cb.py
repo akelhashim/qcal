@@ -834,30 +834,79 @@ def SC(
     )
 
 
-def _mean_sem(evs: list[float]) -> ufloat:
+def _mean_sem(evs: list[float], n_shots: int) -> ufloat:
     """Mean ± SEM of a list of signed expectation values.
+
+    The SEM is the spread of evs across randomizations. If they are
+    all identical, e.g. when a Pauli acts only on noiseless gates and
+    every randomization measures exactly 1, the spread is 0, which
+    would leave the decay fit without an uncertainty; the shot-noise
+    SEM of their mean (see _shot_noise_sem) is used instead.
+
+    Example:
+        >>> m = _mean_sem([0.2, 0.4], n_shots=1000)
+        >>> round(m.n, 3), round(m.s, 3)  # spread across randomizations
+        (0.3, 0.1)
+        >>> m = _mean_sem([1.0, 1.0], n_shots=1000)
+        >>> m.n, round(m.s, 6)  # no spread: shot-noise SEM of 2000 shots
+        (1.0, 0.000999)
 
     Args:
         evs (list[float]): signed expectation values from repeated
             randomizations of the same (Pauli, depth) pair.
+        n_shots (int): number of shots behind each value.
 
     Returns:
-        ufloat: ufloat(nan, nan) if evs is empty; ufloat(mean, 0) if
-            there is exactly one value; otherwise ufloat(mean, SEM).
+        ufloat: ufloat(nan, nan) if evs is empty; ufloat(mean, nan) if
+            there is exactly one value, since its spread across
+            randomizations is unknown; otherwise ufloat(mean, SEM).
     """
     if not evs:
         return ufloat(np.nan, np.nan)
     mean = float(np.mean(evs))
-    sem = (
-        float(np.std(evs, ddof=1)) / np.sqrt(len(evs))
-        if len(evs) > 1 else 0.0
-    )
+    if len(evs) == 1:
+        return ufloat(mean, np.nan)
+    sem = float(np.std(evs, ddof=1)) / np.sqrt(len(evs))
+    if sem == 0:
+        sem = _shot_noise_sem(mean, n_shots * len(evs))
     return ufloat(mean, sem)
+
+
+def _shot_noise_sem(ev: float, n_shots: int) -> float:
+    """Shot-noise SEM of a parity expectation value.
+
+    Each shot gives a parity of +1 or -1, so the mean of n_shots of
+    them has variance (1 - ev^2) / n_shots. That is 0 at ev = ±1,
+    so the probability of +1 is estimated with one pseudo-count added
+    to each outcome (Laplace's rule of succession), which keeps it
+    strictly between 0 and 1::
+
+        p = (n_plus + 1) / (n_shots + 2),  n_plus = (1 + ev) / 2 * n_shots
+        SEM = sqrt(4 p (1 - p) / n_shots)
+
+    Example:
+        >>> round(_shot_noise_sem(0.0, 1000), 4)  # sqrt(1 / 1000)
+        0.0316
+        >>> round(_shot_noise_sem(1.0, 1000), 6)  # ~2 / n_shots, not 0
+        0.001997
+
+    Args:
+        ev (float): the expectation value; values outside [-1, 1]
+            (e.g. after readout correction) are clipped.
+        n_shots (int): number of shots behind ev.
+
+    Returns:
+        float: the SEM.
+    """
+    n_plus = (1 + np.clip(ev, -1, 1)) / 2 * n_shots
+    p = (n_plus + 1) / (n_shots + 2)
+    return float(np.sqrt(4 * p * (1 - p) / n_shots))
 
 
 def _decay_array(
     circuit_depths: Sequence[int],
     evs_by_depth:   dict[int, list[float]],
+    n_shots:        int,
 ) -> np.ndarray:
     """Build a per-depth decay array of ufloats (mean ± SEM).
 
@@ -866,13 +915,15 @@ def _decay_array(
         evs_by_depth (dict[int, list[float]]): depth to list of signed
             EVs from repeated randomizations; a missing depth is
             treated as having no data.
+        n_shots (int): number of shots behind each EV (see _mean_sem).
 
     Returns:
         np.ndarray: 1D array of ufloats, one per entry of
             circuit_depths, in the same order.
     """
     return np.array([
-        _mean_sem(evs_by_depth.get(depth, [])) for depth in circuit_depths
+        _mean_sem(evs_by_depth.get(depth, []), n_shots)
+        for depth in circuit_depths
     ])
 
 
@@ -916,7 +967,10 @@ def _fit_decay_curve(
     # depth (e.g. a single randomization), fall back to an unweighted
     # fit with residual-scaled uncertainties.
     valid_sems = sems[valid]
-    if np.all(np.isfinite(valid_sems)) and np.all(valid_sems > 0):
+    weighted = bool(
+        np.all(np.isfinite(valid_sems)) and np.all(valid_sems > 0)
+    )
+    if weighted:
         fit.fit(
             depths[valid], evs_arr[valid], params=params,
             weights=1 / valid_sems, scale_covar=False,
@@ -933,14 +987,60 @@ def _fit_decay_curve(
         return None, None
 
     b = fit.fit_params['b']
-    if b.stderr is None:
+    b_stderr = b.stderr
+    if b_stderr is None and weighted:
+        # lmfit gives up on the error bars when the fit is exact (zero
+        # residuals, e.g. a noiseless decay of exactly 1 at every
+        # depth), although the weighted covariance is well defined.
+        b_stderr = _weighted_exponential_b_stderr(
+            depths[valid], fit.fit_params['a'].value, b.value, valid_sems
+        )
+    if b_stderr is None:
         logger.warning(
             f" Unable to estimate fit uncertainty for {label} "
             f"({experiment})."
         )
         return None, None
 
-    return fit, uexp(-ufloat(b.value, b.stderr))
+    return fit, uexp(-ufloat(b.value, b_stderr))
+
+
+def _weighted_exponential_b_stderr(
+    depths: np.ndarray,
+    a:      float,
+    b:      float,
+    sems:   np.ndarray,
+) -> float:
+    """Standard error of b in a weighted fit of EV(d) = a * exp(-b d).
+
+    The parameter covariance of a least-squares fit weighted by 1/SEM,
+    without rescaling by the residuals (lmfit's scale_covar=False), is
+    (J^T J)^-1, where J is the Jacobian of the model with respect to
+    (a, b), divided row-wise by the SEMs. This depends only on the
+    fitted parameters and the SEMs, not on the residuals, so it is
+    defined even for an exact fit::
+
+        J[i] = [exp(-b d_i), -a d_i exp(-b d_i)] / SEM_i
+
+    Example:
+        >>> depths = np.array([2.0, 4.0, 8.0])
+        >>> sems = np.full(3, 0.01)
+        >>> round(_weighted_exponential_b_stderr(depths, 1.0, 0.0, sems), 5)
+        0.00231
+
+    Args:
+        depths (np.ndarray): circuit depths fit.
+        a (float): fitted amplitude.
+        b (float): fitted decay constant.
+        sems (np.ndarray): SEM of the EV at each depth.
+
+    Returns:
+        float: the standard error of b.
+    """
+    decay = np.exp(-b * depths)
+    jacobian = np.column_stack([decay, -a * depths * decay]) / sems[:, None]
+    covariance = np.linalg.inv(jacobian.T @ jacobian)
+    return float(np.sqrt(covariance[1, 1]))
 
 
 def _polarization_and_infidelity(
@@ -2399,7 +2499,7 @@ def _cb_class(qpu: type[QPU]) -> type[QPU]:
                                         pooled_subsystem_evs,
                                     )
 
-                            pauli_evs.append(_mean_sem(evs))
+                            pauli_evs.append(_mean_sem(evs, self._n_shots))
 
                         decay = np.array(pauli_evs)
                         self._pauli_decays[experiment][pauli] = decay
@@ -2698,7 +2798,9 @@ def _cb_class(qpu: type[QPU]) -> type[QPU]:
                     subsystem_local_evs[s].items()
                 ):
                     local_key = ''.join(local_pattern)
-                    decay = _decay_array(self._circuit_depths, depth_evs)
+                    decay = _decay_array(
+                        self._circuit_depths, depth_evs, self._n_shots
+                    )
                     fit, f = _fit_decay_curve(
                         depths, decay,
                         f"subsystem {s} pattern '{local_key}'", experiment,
@@ -2937,7 +3039,9 @@ def _cb_class(qpu: type[QPU]) -> type[QPU]:
                     )
 
             for key, depth_evs in evs.items():
-                decay = _decay_array(self._circuit_depths, depth_evs)
+                decay = _decay_array(
+                    self._circuit_depths, depth_evs, self._n_shots
+                )
                 fit, f = _fit_decay_curve(
                     depths, decay, f"Pauli {key}", 'interleaved'
                 )
@@ -2948,7 +3052,9 @@ def _cb_class(qpu: type[QPU]) -> type[QPU]:
 
             for s, local_evs in subsystem_evs.items():
                 for key, depth_evs in local_evs.items():
-                    decay = _decay_array(self._circuit_depths, depth_evs)
+                    decay = _decay_array(
+                        self._circuit_depths, depth_evs, self._n_shots
+                    )
                     fit, f = _fit_decay_curve(
                         depths, decay, f"subsystem {s} pattern '{key}'",
                         'interleaved',
