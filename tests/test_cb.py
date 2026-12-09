@@ -362,6 +362,83 @@ class TestCBConstruction:
         assert cb.subsystems[0] == (0, 1, 2, 3)
         assert sorted(cb.subsystems[1:]) == [(0, 1), (2, 3)]
 
+    def test_custom_subsystems_follow_the_full_register(self, config):
+        cb = CB(
+            Emulator, config, Cycle({CZ(0, 1), CZ(2, 3), X(4)}), [2],
+            analyze_subsystems=[(0, 1, 2, 3), (4,)],
+        )
+        # The full register is always first, then the listed
+        # subsystems in order. The individual CZs are not analyzed,
+        # since they were not listed.
+        assert cb.subsystems == [(0, 1, 2, 3, 4), (0, 1, 2, 3), (4,)]
+
+    def test_custom_subsystem_of_several_gates_is_a_subcycle(self, config):
+        cb = CB(
+            Emulator, config, Cycle({CZ(0, 1), CZ(2, 3), X(4)}), [2],
+            analyze_subsystems=[(0, 1, 2, 3)],
+        )
+        # CZ(0, 1) and CZ(2, 3) together
+        assert cb._subsystem_gate_names[(0, 1, 2, 3)] == 'Subcycle'
+
+    def test_custom_subsystem_of_one_gate_is_named_after_it(self, config):
+        cb = CB(
+            Emulator, config, Cycle({CZ(0, 1), CZ(2, 3), X(4)}), [2],
+            analyze_subsystems=[(0, 1), (4,)],
+        )
+        assert cb._subsystem_gate_names[(0, 1)] == 'CZ'
+        assert cb._subsystem_gate_names[(4,)] == 'X'
+
+    def test_custom_subsystem_qubit_order_does_not_matter(self, config):
+        cb = CB(
+            Emulator, config, Cycle({CZ(0, 1), CZ(2, 3), X(4)}), [2],
+            analyze_subsystems=[(2, 3, 0, 1)],
+        )
+        # Stored sorted, as (0, 1, 2, 3)
+        assert cb.subsystems == [(0, 1, 2, 3, 4), (0, 1, 2, 3)]
+
+    def test_single_qubit_custom_subsystem_can_be_an_int(self, config):
+        cb = CB(
+            Emulator, config, Cycle({CZ(0, 1), CZ(2, 3), X(4)}), [2],
+            analyze_subsystems=[4],
+        )
+        assert cb.subsystems == [(0, 1, 2, 3, 4), (4,)]
+
+    def test_duplicate_custom_subsystems_are_added_once(self, config):
+        cb = CB(
+            Emulator, config, Cycle({CZ(0, 1), CZ(2, 3), X(4)}), [2],
+            analyze_subsystems=[(0, 1), (1, 0)],
+        )
+        assert cb.subsystems == [(0, 1, 2, 3, 4), (0, 1)]
+
+    def test_listing_the_full_register_does_not_duplicate_it(self, config):
+        cb = CB(
+            Emulator, config, Cycle({CZ(0, 1), CZ(2, 3)}), [2],
+            analyze_subsystems=[(0, 1, 2, 3)],
+        )
+        # The full register is always analyzed, and only once
+        assert cb.subsystems == [(0, 1, 2, 3)]
+
+    def test_custom_subsystems_must_not_cut_a_gate(self, config):
+        # (0, 1, 2) holds all of CZ(0, 1) but only half of CZ(2, 3)
+        with pytest.raises(ValueError, match='smallest subsystem'):
+            CB(
+                Emulator, config, Cycle({CZ(0, 1), CZ(2, 3)}), [2],
+                analyze_subsystems=[(0, 1, 2)],
+            )
+
+    def test_custom_subsystems_must_be_in_the_cycle(self, config):
+        # The cycle does not act on qubit 5
+        with pytest.raises(ValueError, match='does not act on'):
+            CB(
+                Emulator, config, Cycle({CZ(0, 1), CZ(2, 3)}), [2],
+                analyze_subsystems=[(0, 1, 5)],
+            )
+
+    def test_custom_subsystems_require_a_cycle(self, config):
+        circuit = Circuit([Cycle({CZ(0, 1)}), Cycle({CZ(0, 1)})])
+        with pytest.raises(ValueError, match='requires cycle_or_circuit'):
+            CB(Emulator, config, circuit, [1], analyze_subsystems=[(0, 1)])
+
     def test_experiments_follow_include_ref_cycle(self, config):
         cb = CB(Emulator, config, Cycle({CZ(0, 1)}), [2])
         assert list(cb.fit) == ['interleaved']
@@ -922,6 +999,187 @@ class TestCBAnalyzeSubsystems:
         assert len(cb._pauli_groups) == 1
         evs = pooled['interleaved'][(0, 1)][('X', 'Z')][2]
         assert len(evs) == n_randomizations
+
+
+class TestCBCustomSubsystems:
+    """CB of the cycle {CZ(0, 1), X(2), X(3)}.
+
+    Simulated with 2% depolarizing noise on the CZ only; the X gates
+    and readout are noiseless. Run with
+    analyze_subsystems=[(0, 1, 2), 3], i.e. CZ(0, 1) and X(2) analyzed
+    together as one subcycle, and X(3) on its own.
+
+    Every Pauli supported only on the noiseless X gates measures
+    exactly 1 in every randomization, so these tests also check that
+    such Paulis are kept (their error is the shot-noise SEM).
+    """
+
+    CZ_DEPOLARIZING_RATE = 0.02
+
+    @pytest.fixture(scope='class')
+    @staticmethod
+    def cb():
+        random.seed(4)
+        np.random.seed(4)
+        noise = DepolarizingNoise(
+            single_qubit=0.0,
+            two_qubit=TestCBCustomSubsystems.CZ_DEPOLARIZING_RATE,
+        )
+        cb = CB(
+            Emulator, Config(EXAMPLE_CONFIG_PATH),
+            cycle_or_circuit=Cycle({CZ(0, 1), X(2), X(3)}),
+            circuit_depths=[2, 4, 8],
+            n_decays=30,
+            n_randomizations=6,
+            n_shots=1000,
+            analyze_subsystems=[(0, 1, 2), 3],
+            simulator=DensityMatrixSimulator(error_model=noise),
+        )
+        _quiet(cb.run)
+        return cb
+
+    def test_subcycle_infidelity_is_the_cz_infidelity(self, cb):
+        # X(2) is noiseless, so the subcycle's only error is the CZ's.
+        # The process fidelity of (CZ noise) x (no noise) is that of
+        # the CZ noise alone.
+        expected = _depolarizing_infidelity(
+            self.CZ_DEPOLARIZING_RATE, dim=4
+        )
+        e_F = cb.subsystem_infidelities[(0, 1, 2)]
+        assert e_F.n == pytest.approx(expected, abs=N_SIGMA * e_F.s)
+
+    def test_noiseless_x_is_kept_with_zero_infidelity(self, cb):
+        # X(3) has no noise, so its 'X', 'Y' and 'Z' decays are exactly
+        # 1 at every depth. They must still be fit, not dropped.
+        assert set(cb.subsystem_pauli_fidelities['interleaved'][(3,)]) == {
+            'X', 'Y', 'Z'
+        }
+        assert cb.subsystem_infidelities[(3,)].n == pytest.approx(
+            0, abs=1e-3
+        )
+
+    def test_subsystem_pauli_fidelities_are_keyed_by_local_paulis(
+        self, cb
+    ):
+        local = cb.subsystem_pauli_fidelities['interleaved']
+        assert set(local) == {(0, 1, 2), (3,)}
+        # e.g. 'XZI' on qubits (0, 1, 2), and 'X' on qubit 3
+        assert all(len(pauli) == 3 for pauli in local[(0, 1, 2)])
+        assert all(len(pauli) == 1 for pauli in local[(3,)])
+
+    def test_summary_table_rows(self, cb):
+        summary = cb.subsystem_summary
+        assert list(summary['Subset']) == [(0, 1, 2, 3), (0, 1, 2), (3,)]
+        assert list(summary['Operation']) == ['Cycle', 'Subcycle', 'X']
+
+    def test_loss_has_one_entry_per_custom_subsystem(self, cb):
+        # The full register is not included, and a single-qubit
+        # subsystem is keyed by its qubit (an int)
+        assert set(cb.loss) == {(0, 1, 2), 3}
+
+
+class TestCBAddSubsystems:
+    """Two identical CB runs of the cycle {CZ(0, 1), X(2), X(3)}.
+
+    Both use the same seed, settings and noise (2% depolarizing on the
+    CZ only; the X gates and readout are noiseless), so they measure
+    exactly the same data:
+      - cb_upfront: analyze_subsystems=[(0, 1, 2), 3] passed to CB.
+      - cb_added: analyze_subsystems=False, then, after run(),
+        add_subsystems([(0, 1, 2), 3]).
+    Adding the subsystems after the run must give the same results as
+    passing them upfront.
+    """
+
+    @pytest.fixture(scope='class')
+    @staticmethod
+    def cb_upfront():
+        random.seed(6)
+        np.random.seed(6)
+        noise = DepolarizingNoise(single_qubit=0.0, two_qubit=0.02)
+        cb = CB(
+            Emulator, Config(EXAMPLE_CONFIG_PATH),
+            cycle_or_circuit=Cycle({CZ(0, 1), X(2), X(3)}),
+            circuit_depths=[2, 4],
+            n_decays=10,
+            n_randomizations=2,
+            n_shots=200,
+            analyze_subsystems=[(0, 1, 2), 3],
+            simulator=DensityMatrixSimulator(error_model=noise),
+        )
+        _quiet(cb.run)
+        return cb
+
+    @pytest.fixture(scope='class')
+    @staticmethod
+    def cb_added():
+        random.seed(6)
+        np.random.seed(6)
+        noise = DepolarizingNoise(single_qubit=0.0, two_qubit=0.02)
+        cb = CB(
+            Emulator, Config(EXAMPLE_CONFIG_PATH),
+            cycle_or_circuit=Cycle({CZ(0, 1), X(2), X(3)}),
+            circuit_depths=[2, 4],
+            n_decays=10,
+            n_randomizations=2,
+            n_shots=200,
+            analyze_subsystems=False,
+            simulator=DensityMatrixSimulator(error_model=noise),
+        )
+        _quiet(cb.run)
+        _quiet(lambda: cb.add_subsystems([(0, 1, 2), 3], plot=False))
+        return cb
+
+    def test_same_subsystems(self, cb_upfront, cb_added):
+        assert cb_added.subsystems == [(0, 1, 2, 3), (0, 1, 2), (3,)]
+        assert cb_upfront.subsystems == cb_added.subsystems
+
+    def test_same_subsystem_infidelities(self, cb_upfront, cb_added):
+        for s in [(0, 1, 2), (3,)]:
+            assert cb_added.subsystem_infidelities[s].n == (
+                pytest.approx(cb_upfront.subsystem_infidelities[s].n)
+            )
+
+    def test_same_summary_table(self, cb_upfront, cb_added):
+        assert list(cb_added.subsystem_summary['Operation']) == [
+            'Cycle', 'Subcycle', 'X'
+        ]
+        assert list(cb_added.subsystem_summary['Operation']) == list(
+            cb_upfront.subsystem_summary['Operation']
+        )
+
+    def test_same_whole_cycle_infidelity(self, cb_upfront, cb_added):
+        # Re-analyzing must not change the whole-cycle result
+        assert cb_added.process_infidelity.n == pytest.approx(
+            cb_upfront.process_infidelity.n
+        )
+
+    def test_adding_an_analyzed_subsystem_again_does_nothing(
+        self, cb_added
+    ):
+        _quiet(lambda: cb_added.add_subsystems([(0, 1, 2)], plot=False))
+        assert cb_added.subsystems == [(0, 1, 2, 3), (0, 1, 2), (3,)]
+
+    def test_requires_a_run(self, config):
+        cb = CB(Emulator, config, Cycle({CZ(0, 1), CZ(2, 3)}), [2])
+        # run() was not called
+        with pytest.raises(RuntimeError, match='run'):
+            cb.add_subsystems([(0, 1)])
+
+    def test_rejects_all_if_any_subsystem_is_invalid(self, config):
+        cb = CB(Emulator, config, Cycle({CZ(0, 1), CZ(2, 3)}), [2])
+        # (0, 1) is valid, but (0, 1, 2) cuts CZ(2, 3) in half
+        with pytest.raises(ValueError, match='smallest subsystem'):
+            cb.add_subsystems([(0, 1), (0, 1, 2)])
+        # Neither was added
+        assert cb.subsystems == [(0, 1, 2, 3)]
+
+    def test_requires_a_cycle(self, config):
+        # A two-cycle Circuit, not a single Cycle
+        circuit = Circuit([Cycle({CZ(0, 1)}), Cycle({CZ(0, 1)})])
+        cb = CB(Emulator, config, circuit, [1])
+        with pytest.raises(ValueError, match='requires cycle_or_circuit'):
+            cb.add_subsystems([(0, 1)])
 
 
 class TestCBReadoutCorrection:

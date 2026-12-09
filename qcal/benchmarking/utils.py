@@ -346,6 +346,51 @@ def _is_connected_subset(
     return visited == subset
 
 
+def _name_subsystems_by_gates(
+    cycle:      Cycle,
+    subsystems: Iterable[Sequence[int]],
+) -> dict[tuple, str]:
+    """Key and name each subsystem of a cycle after the gates in it.
+
+    A subsystem that is exactly one gate's qubits is keyed by that
+    gate's qubits, in the gate's order, and named after the gate, so it
+    matches the subsystems analyze_subsystems=True produces. Any other
+    subsystem spans several gates; it is keyed by its sorted qubits and
+    named 'Subcycle' (the whole cycle is named 'Cycle'). Duplicates are
+    dropped. Each subsystem must be a union of whole gate bodies (see
+    _check_gate_body_unions).
+
+    Example:
+        >>> from qcal.circuit import Cycle
+        >>> from qcal.gates.single_qubit import X90
+        >>> from qcal.gates.two_qubit import CZ
+        >>> cycle = Cycle({CZ(1, 0), CZ(2, 3), X90(4)})
+        >>> _name_subsystems_by_gates(cycle, [(2, 3, 0, 1), (0, 1), (4,)])
+        {(0, 1, 2, 3): 'Subcycle', (1, 0): 'CZ', (4,): 'X90'}
+
+    Args:
+        cycle (Cycle): the benchmarked cycle.
+        subsystems (Iterable[Sequence[int]]): qubit labels of each
+            subsystem.
+
+    Returns:
+        dict[tuple, str]: subsystem qubits to subsystem name, in the
+            order given.
+    """
+    gate_of = {q: gate for gate in cycle.gates for q in gate.qubits}
+    named: dict[tuple, str] = {}
+    for subsystem in subsystems:
+        gates = {gate_of[q].qubits: gate_of[q] for q in subsystem}
+        if len(gates) == 1:
+            (key, gate), = gates.items()
+            name = gate.name
+        else:
+            key = tuple(sorted(subsystem))
+            name = 'Subcycle'
+        named.setdefault(key, name)
+    return named
+
+
 def _pad_pauli(
     local_pattern: PauliString,
     positions:     Sequence[int],

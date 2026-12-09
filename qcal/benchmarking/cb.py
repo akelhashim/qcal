@@ -29,6 +29,9 @@ from uncertainties.umath import exp as uexp
 from qcal.analysis.leakage import analyze_leakage
 from qcal.benchmarking.utils import (
     PauliString,
+    _check_gate_body_unions,
+    _gate_bodies,
+    _name_subsystems_by_gates,
     _pad_pauli,
     generate_n_qubit_pauli_measurement_groups,
     generate_random_n_qubit_paulis,
@@ -124,7 +127,7 @@ def CB(
     decompose_to_zxzxz: bool = False,
     include_ref_cycle:  bool = False,
     targeted_decays:    Sequence[str] | None = None,
-    analyze_subsystems: bool = False,
+    analyze_subsystems: bool | Sequence[int | Sequence[int]] = False,
     readout_correction: bool = False,
     **kwargs,
 ) -> Callable:
@@ -210,12 +213,26 @@ def CB(
             this is used instead of randomly sampling n_decays Pauli decay
             strings, and each string must have length equal to the number
             of qubits in cycle_or_circuit.
-        analyze_subsystems (bool): whether to additionally compute a
-            marginal process infidelity for each individual gate body
-            (subsystem) in cycle_or_circuit, e.g. each disjoint CZ pair
-            in a multi-qubit CZ cycle. Defaults to False. Requires
-            cycle_or_circuit to be a Cycle (not a multi-cycle Circuit)
-            with at least two gates. When True, every sampled decay
+        analyze_subsystems (bool | Sequence[int | Sequence[int]]):
+            whether to additionally compute a marginal process
+            infidelity for each individual gate body (subsystem) in
+            cycle_or_circuit, e.g. each disjoint CZ pair in a
+            multi-qubit CZ cycle. Defaults to False. Requires
+            cycle_or_circuit to be a Cycle (not a multi-cycle Circuit);
+            True additionally requires at least two gates. Instead of
+            True, a list of custom subsystems can be given, e.g.
+            [(0, 1, 2, 3), (4, 5)] to analyze two CZ pairs jointly
+            (a single qubit can be given as an int). Each must be a
+            union of whole gate bodies, since a subsystem that cuts a
+            multi-qubit gate has no well-defined marginal decay. One
+            that spans several gates is named 'Subcycle' in the
+            summary table and plots. Besides
+            the whole cycle, which is always analyzed, only the listed
+            subsystems are analyzed, so include individual gate bodies
+            in the list to analyze them too. Custom subsystems
+            can also be added after the run, with add_subsystems, which
+            re-analyzes the existing data. When analyzing
+            subsystems, every sampled decay
             Pauli is marginalized and refit per subsystem: e.g. a decay
             of 'IXYZ' on two disjoint pairs contributes an 'IX'
             measurement of the first pair and a 'YZ' measurement of the
@@ -1428,7 +1445,9 @@ def _cb_class(qpu: type[QPU]) -> type[QPU]:
             decompose_to_zxzxz: bool = False,
             include_ref_cycle:  bool = False,
             targeted_decays:    Sequence[str] | None = None,
-            analyze_subsystems: bool = False,
+            analyze_subsystems: bool | Sequence[int | Sequence[int]] = (
+                False
+            ),
             readout_correction: bool = False,
             **kwargs,
         ) -> None:
@@ -1524,15 +1543,15 @@ def _cb_class(qpu: type[QPU]) -> type[QPU]:
             }
             self._process_infidelities = {}
 
-            self._analyze_subsystems = analyze_subsystems
             # self._subsystems always includes the full register (the
             # whole cycle) as its first entry, so the whole-cycle and
             # per-gate-body analyses/plots can share the same
             # machinery (_compute_subsystem_infidelities,
             # _build_subsystem_summary, plot) via one uniform loop.
-            # Gate-body subsystems are appended only when
-            # analyze_subsystems is True; the extra marginalize-and-
-            # refit work in _accumulate_subsystem_evs/
+            # Gate-body (or custom) subsystems are appended only when
+            # analyze_subsystems is True (or a list), or by
+            # add_subsystems; the extra marginalize-and-refit work in
+            # _accumulate_subsystem_evs/
             # _fit_subsystem_decays is skipped for the full register,
             # since it's already covered directly by the main per-Pauli
             # fit above.
@@ -1574,31 +1593,33 @@ def _cb_class(qpu: type[QPU]) -> type[QPU]:
                 str, dict[tuple, dict[str, FitExponential]]
             ] = {experiment: {} for experiment in self._experiments}
 
-            if analyze_subsystems:
-                if not isinstance(cycle_or_circuit, Cycle):
-                    raise ValueError(
-                        "analyze_subsystems requires cycle_or_circuit to "
-                        "be a Cycle, since subsystems are derived from "
-                        "its constituent gates."
-                    )
+            # Gate bodies of cycle_or_circuit, i.e. the subsystems
+            # that are single qubits/pairs on the QPU graph (see
+            # _plot_subsystem_heatmap).
+            self._cycle_gate_bodies: set[tuple] = (
+                {gate.qubits for gate in cycle_or_circuit.gates}
+                if isinstance(cycle_or_circuit, Cycle) else set()
+            )
+            # Whether any subsystem besides the full register is
+            # analyzed; gates the marginalize-and-refit work. Kept up
+            # to date by _register_subsystems.
+            self._analyze_subsystems = False
+            if analyze_subsystems is True:
+                self._require_cycle('analyze_subsystems')
                 if cycle_or_circuit.n_gates < 2:
                     raise ValueError(
                         "analyze_subsystems requires cycle_or_circuit to "
                         "contain at least two gates; there is nothing to "
                         "marginalize with a single gate body."
                     )
-                gate_subsystems = [
-                    gate.qubits for gate in cycle_or_circuit.gates
-                ]
-                self._subsystems += gate_subsystems
-                self._subsystem_gate_names.update({
+                self._register_subsystems({
                     gate.qubits: gate.name
                     for gate in cycle_or_circuit.gates
                 })
-                self._subsystem_positions.update({
-                    s: [self._qubits.index(q) for q in s]
-                    for s in gate_subsystems
-                })
+            elif analyze_subsystems is not False:
+                self._register_subsystems(self._name_custom_subsystems(
+                    analyze_subsystems, 'analyze_subsystems'
+                ))
 
             self._readout_correction = readout_correction
             # Kept so the RandomizedReadout experiment runs on an
@@ -1738,8 +1759,9 @@ def _cb_class(qpu: type[QPU]) -> type[QPU]:
             """Loss for each subsystem of the cycle_or_circuit.
 
             This property can be used for parameter optimization. The
-            loss is the process infidelity of each gate-body subsystem
-            (see subsystem_infidelities). If analyze_subsystems was
+            loss is the process infidelity of each gate-body (or
+            custom) subsystem (see subsystem_infidelities). If
+            analyze_subsystems was
             False, the whole register is the only subsystem and its
             process infidelity is used.
 
@@ -1769,10 +1791,12 @@ def _cb_class(qpu: type[QPU]) -> type[QPU]:
             Mirrors process_infidelity: this is the bare (reference-
             corrected) infidelity per subsystem if include_ref_cycle
             was True, or the dressed infidelity otherwise. Only
-            populated when analyze_subsystems was True. A subsystem is
-            the qubit tuple acted on by one gate in cycle_or_circuit
-            (e.g. one CZ pair). The full dressed/reference/bare
-            breakdown per subsystem is available via subsystem_summary.
+            populated when analyze_subsystems was True (or a list), or
+            after add_subsystems. A subsystem is the qubit tuple acted
+            on by one gate in cycle_or_circuit (e.g. one CZ pair), or a
+            custom union of gate bodies (see analyze_subsystems). The
+            full dressed/reference/bare breakdown per subsystem is
+            available via subsystem_summary.
 
             Returns:
                 dict[tuple, ufloat]: subsystem qubits to process
@@ -1818,7 +1842,9 @@ def _cb_class(qpu: type[QPU]) -> type[QPU]:
             The first entry is always the full register (the whole
             cycle). If analyze_subsystems was True, this is followed
             by one entry per constituent gate body in
-            cycle_or_circuit (e.g. each disjoint CZ pair).
+            cycle_or_circuit (e.g. each disjoint CZ pair); if it was a
+            list, by each custom subsystem, in the order given.
+            Subsystems added with add_subsystems come last.
 
             Returns:
                 list[tuple]: qubit tuples, one per subsystem.
@@ -2136,6 +2162,69 @@ def _cb_class(qpu: type[QPU]) -> type[QPU]:
             self._circuits['twirl_strings'] = twirl_strs_list
             self._circuits['experiment'] = experiment_labels
 
+        def add_subsystems(
+            self,
+            subsystems: Sequence[int | Sequence[int]],
+            plot:       bool = True,
+        ) -> None:
+            """Add subsystems after the experiment has run, and
+            re-analyze.
+
+            The subsystems are analyzed exactly as those passed via
+            analyze_subsystems: the measured data is marginalized onto
+            each and refit, so no new circuits are run. analyze() is
+            re-run once on the existing results, which updates every
+            result property (e.g. subsystem_infidelities, loss) and the
+            subsystem_summary table, which is displayed again.
+
+            Example:
+                Analyze two CZ pairs jointly, and qubit 4 alone, after a
+                run::
+
+                    cb = CB(qpu, config,
+                            Cycle({CZ(0, 1), CZ(2, 3), X90(4), ...}),
+                            circuit_depths, analyze_subsystems=True)
+                    cb.run()
+                    cb.add_subsystems([(0, 1, 2, 3), (4,)])
+                    cb.subsystem_infidelities[(0, 1, 2, 3)]
+
+            Args:
+                subsystems (Sequence[int | Sequence[int]]): qubits of
+                    each subsystem, e.g. [(0, 1, 2, 3), (4,)]; a single
+                    qubit can be given as an int. Like the custom
+                    subsystems of analyze_subsystems, each must be a
+                    union of whole gate bodies of cycle_or_circuit.
+                plot (bool): whether to plot the new subsystems' decays
+                    and Pauli infidelities (see plot). Defaults to True.
+
+            Raises:
+                RuntimeError: if the experiment has not been run yet.
+                ValueError: if cycle_or_circuit is not a Cycle, or a
+                    subsystem is not a union of whole gate bodies.
+            """
+            names = self._name_custom_subsystems(
+                subsystems, 'add_subsystems'
+            )
+            if self._circuits is None:
+                raise RuntimeError(
+                    "add_subsystems requires the experiment to have "
+                    "been run; call run() first."
+                )
+            added = self._register_subsystems(names)
+            if not added:
+                logger.info(
+                    f" Subsystems {list(subsystems)} are already "
+                    "analyzed; see subsystem_summary."
+                )
+                return
+
+            self.analyze()
+            self._build_subsystem_summary()
+            if plot:
+                for experiment in self._experiments:
+                    for s in added:
+                        self._plot_subsystem(experiment, s)
+
         def analyze(self) -> None:
             """Fit per-Pauli decay curves and estimate the cycle infidelity.
 
@@ -2381,6 +2470,88 @@ def _cb_class(qpu: type[QPU]) -> type[QPU]:
                 self._e_F = self._process_infidelities.get(
                     'dressed', np.nan
                 )
+
+        def _require_cycle(self, caller: str) -> None:
+            """Raise unless cycle_or_circuit is a Cycle.
+
+            Args:
+                caller (str): name of the argument or method that needs
+                    a Cycle, for the error message.
+
+            Raises:
+                ValueError: if cycle_or_circuit is not a Cycle.
+            """
+            if not isinstance(self._cycle_or_circuit, Cycle):
+                raise ValueError(
+                    f"{caller} requires cycle_or_circuit to be a Cycle, "
+                    "since subsystems are derived from its constituent "
+                    "gates."
+                )
+
+        def _name_custom_subsystems(
+            self,
+            subsystems: Iterable[int | Sequence[int]],
+            caller:     str,
+        ) -> dict[tuple, str]:
+            """Validate custom subsystems and name them after their gates.
+
+            Args:
+                subsystems (Iterable[int | Sequence[int]]): qubits of
+                    each subsystem; a single qubit can be given as an
+                    int.
+                caller (str): name of the argument or method the
+                    subsystems came from, for the error messages.
+
+            Returns:
+                dict[tuple, str]: subsystem qubits to subsystem name
+                    (see _name_subsystems_by_gates).
+
+            Raises:
+                ValueError: if cycle_or_circuit is not a Cycle, or a
+                    subsystem is not a union of whole gate bodies (see
+                    _check_gate_body_unions).
+            """
+            self._require_cycle(caller)
+            subsystems = [
+                (s,) if isinstance(s, int | np.integer) else tuple(s)
+                for s in subsystems
+            ]
+            _check_gate_body_unions(
+                subsystems, self._qubits,
+                _gate_bodies(self._cycle_or_circuit), caller,
+            )
+            return _name_subsystems_by_gates(
+                self._cycle_or_circuit, subsystems
+            )
+
+        def _register_subsystems(
+            self, names: dict[tuple, str]
+        ) -> list[tuple]:
+            """Append subsystems to those analyzed.
+
+            Skips the full register (always the first entry of
+            self._subsystems) and any subsystem already registered.
+
+            Args:
+                names (dict[tuple, str]): subsystem qubits to subsystem
+                    name, as used in the summary table and plots.
+
+            Returns:
+                list[tuple]: the subsystems that were added.
+            """
+            added = [
+                s for s in names
+                if set(s) != set(self._qubits)
+                and s not in self._subsystem_positions
+            ]
+            self._subsystems += added
+            for s in added:
+                self._subsystem_gate_names[s] = names[s]
+                self._subsystem_positions[s] = [
+                    self._qubits.index(q) for q in s
+                ]
+            self._analyze_subsystems = len(self._subsystems) > 1
+            return added
 
         def _accumulate_subsystem_evs(
             self,
@@ -2963,8 +3134,8 @@ def _cb_class(qpu: type[QPU]) -> type[QPU]:
             experiment's own plot, since it is not a per-Pauli quantity
             of either curve alone.
 
-            If analyze_subsystems is True, a QPU heatmap of the
-            marginalized per-subsystem infidelities (self.
+            If analyze_subsystems is True (or a list), a QPU heatmap of
+            the marginalized per-gate-body infidelities (self.
             subsystem_infidelities) is drawn first, before the raw
             per-subsystem plots described above.
 
@@ -2988,12 +3159,14 @@ def _cb_class(qpu: type[QPU]) -> type[QPU]:
             Draws self.subsystem_infidelities (dressed infidelity by
             default, or bare/reference-corrected infidelity if
             include_ref_cycle was True) over the gate-body subsystems
-            only, i.e. self._subsystems excluding the whole-cycle
-            entry, since the latter isn't a single qubit/pair node or
-            edge on the QPU graph.
+            only, excluding the whole-cycle entry and any custom
+            subsystem spanning several gate bodies, since those aren't
+            a single qubit/pair node or edge on the QPU graph.
             """
             values = {}
             for s in self._subsystems[1:]:
+                if s not in self._cycle_gate_bodies:
+                    continue
                 e_F = self.subsystem_infidelities.get(s)
                 if e_F is None:
                     continue

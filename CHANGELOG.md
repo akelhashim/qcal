@@ -27,6 +27,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Custom CB subsystems. `CB`'s `analyze_subsystems` now also takes a
+  list of subsystems to analyze instead of the individual gate bodies,
+  e.g. `analyze_subsystems=[(0, 1, 2, 3), 4]` to get the joint marginal
+  infidelity of two CZ pairs and the infidelity of qubit 4 alone. The
+  whole cycle is always analyzed as well. Each
+  subsystem must be a union of whole gate bodies of the cycle (a
+  `ValueError` is raised otherwise). One that spans several gates is
+  named 'Subcycle' in `subsystem_summary` and the plots, e.g.
+  'Subcycle(0, 1, 2, 3)'. As with `True`, this
+  only reanalyzes the measured data and adds no circuits. Subsystems
+  can also be added after the experiment has run, with
+  `CB.add_subsystems(subsystems, plot=True)`, e.g.
+  `cb.add_subsystems([(0, 1, 2, 3), (4,)])`, which re-analyzes the
+  existing results, displays the updated summary table, and plots the
+  new subsystems.
 - GST error bars. `GST` (and `SimultaneousGST`, `SingleQubitGST`,
   `TwoQubitGST`, and `QuantumInstrumentGST`) take
   `error_bar_method='hessian'`, `'bootstrap'`, or
