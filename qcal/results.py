@@ -30,7 +30,10 @@ logger = logging.getLogger(__name__)
 # Bitstrings of at most this many bits are QP readout corrected with dense
 # Walsh-Hadamard transforms (2^n floats); longer ones sparsely. Likewise,
 # confusion-matrix readout correction is dense for at most 2^20 possible dit
-# strings, and uses M3 otherwise.
+# strings, and uses M3 otherwise. Above 20 bits, dense QP readout correction
+# is slower than sparse for typical shot counts (e.g. 26 s vs 2 s for 24
+# bits with 4% errors and 1e4 shots), uses more memory, and is no more
+# accurate.
 _DENSE_MAX_BITS = 20
 
 
@@ -435,7 +438,9 @@ class Results:
         """Apply quasi-probabilistic readout correction (QPRC).
 
         See ``qp_readout_correction`` for details. The results must have
-        been obtained using randomized readout.
+        been obtained using randomized readout. The accuracy of the
+        correction is mostly limited by the number of shots, since the
+        inverse amplifies shot noise, especially for many qubits.
 
         Args:
             rr_char_results (Results | Dict): results of measuring the
@@ -447,17 +452,20 @@ class Results:
             threshold (float, optional): quasi-probabilities with magnitude
                 less than or equal to this value are discarded when
                 constructing the inverse. Only used for bitstrings longer
-                than 20 bits. With more than about 1e5 shots, a lower
-                threshold (e.g. 1e-6) may be more accurate, at the cost of
-                more memory and time. Defaults to 1e-5.
+                than 20 bits. Corrected counts at or below ``threshold``
+                times the number of shots are also discarded. A lower
+                threshold (e.g. 1e-6) is closer to the exact inverse, at
+                the cost of more memory and time, but not necessarily
+                closer to the ideal results. See ``qp_readout_correction``.
+                Defaults to 1e-5.
             partitions (Sequence[Sequence[Sequence[int]]] | None, optional):
                 levels of disjoint partitions of bitstring indices over
                 which to correct before the global correction. If None,
                 partitions are only used if p_0 <= 1/2. Defaults to None.
             max_iterations (int | None, optional): maximum number of global
                 corrections. If None, 10 for bitstrings of at most 20 bits
-                (where extra corrections are cheap) and 1 otherwise.
-                Defaults to None.
+                (where extra corrections are cheap) and 1 otherwise, where
+                more rarely changes the results. Defaults to None.
             tol (float, optional): L1 distance between the residual error
                 quasi-distribution and the identity below which no further
                 global corrections are performed. Not used if
@@ -1114,6 +1122,17 @@ def qp_readout_correction(
     manner, so that the cost scales with the number of observed bitstrings
     rather than with 2^n.
 
+    The accuracy of the correction is mostly limited by the number of shots,
+    not by ``threshold`` or ``max_iterations``: the inverse amplifies the
+    shot noise of the measured counts, more so for more qubits or larger
+    readout errors. For example, for a 20-qubit GHZ state with independent
+    4% readout errors, the correction reduces the total variation distance
+    from the ideal distribution from 0.55 to 0.15 with 1e4 shots, even if
+    the error distribution is known exactly, and to 0.07 and 0.03 with 1e5
+    and 1e6 shots. The number of shots of ``rr_char_results`` matters less:
+    1e4 instead of an exactly known error distribution only increases the
+    distance from 0.15 to 0.18.
+
     Example:
         Measuring '00' with randomized readout characterizes the error
         distribution: here, each bit flips with probability 0.05, but never
@@ -1136,9 +1155,14 @@ def qp_readout_correction(
         threshold (float, optional): quasi-probabilities with magnitude
             less than or equal to this value are discarded when constructing
             the inverse. This bounds the growth of the support for
-            ``order > 1``. Only used for bitstrings longer than 20 bits.
-            With more than about 1e5 shots, a lower threshold (e.g. 1e-6)
-            may be more accurate, at the cost of more memory and time.
+            ``order > 1``. Corrected counts at or below ``threshold`` times
+            the number of shots are also discarded. Only used for
+            bitstrings longer than 20 bits. A lower threshold (e.g. 1e-6)
+            is closer to the exact inverse, at the cost of more memory and
+            time, but not necessarily closer to the ideal results, since
+            much of what it keeps is amplified shot noise. It is mainly
+            useful with many shots (e.g. 1e6, where 1e-5 discards up to 10
+            counts) if many bitstrings are expected with few counts each.
             Defaults to 1e-5.
         partitions (Sequence[Sequence[Sequence[int]]] | None, optional):
             levels of disjoint partitions of bitstring indices over which to
@@ -1153,7 +1177,10 @@ def qp_readout_correction(
             (a single global correction). If None, 10 for bitstrings of at
             most 20 bits (where repeated corrections are cheap) and 1
             otherwise (where each repetition costs far more than the first
-            correction). Defaults to None.
+            correction). For bitstrings longer than 20 bits, more than 1
+            rarely changes the results, since the residual error after the
+            first correction is mostly below ``threshold``. Defaults to
+            None.
         tol (float, optional): L1 distance between the residual error
             quasi-distribution and the identity below which no further
             global corrections are performed. Defaults to 1e-3.
