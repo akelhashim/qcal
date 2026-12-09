@@ -151,20 +151,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   middle of `analyze()`. `GST.modes` always holds plain strings, and
   `GST.error_bar_method` is an `ErrorBarMethod` (equal to the string it
   was given, e.g. `'hessian'`).
-- `Results.apply_qp_readout_correction` (and so `Results(...,
+- QP readout correction (`qp_readout_correction`,
+  `Results.apply_qp_readout_correction`, and `Results(...,
   rr_char_results=...)`) no longer runs out of memory or takes minutes
   for more than 20 qubits. For bitstrings longer than 20 bits it now
   performs a single global correction by default, since repeating it
   multiplied the memory and time used, and discards quasi-probabilities
-  below 1e-5 rather than 1e-8, which barely changes the results.
-  `max_iterations` now defaults to `None`: 10 for up to 20 qubits (as
-  before) and 1 otherwise. `threshold` now defaults to 1e-5.
-  `qp_readout_correction` keeps its previous defaults.
+  below 1e-5 rather than 1e-8, which barely changes the results for
+  fewer than about 1e5 shots. `max_iterations` now defaults to `None`:
+  10 for up to 20 qubits (as before) and 1 otherwise. `threshold` now
+  defaults to 1e-5. Results for up to 20 qubits are unchanged.
 - QP readout correction no longer warns that it did not converge when
   `max_iterations=1`, since a single correction was requested.
-- `qp_readout_correction` uses less memory and time for bitstrings
-  longer than 20 bits: the inverse is applied to the data term by term
-  instead of being constructed first. Without `threshold`, the results
+- `qp_readout_correction` uses much less memory and time for bitstrings
+  longer than 20 bits: the inverse is applied to the data term by term,
+  and block by block when correcting over partitions, instead of being
+  constructed first. For example, 40 qubits with 2% readout errors
+  (which requires partitions) previously ran out of memory and now take
+  about a second at `threshold=1e-5`. Without `threshold`, the results
   are unchanged. With it, they are closer to the exact correction than
   before, e.g. about half the error at `threshold=1e-5`.
 

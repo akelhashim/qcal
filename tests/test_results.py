@@ -927,6 +927,38 @@ def _random_qprc_inputs(n: int, eps: float, corr: float, seed: int):
     return data, rr
 
 
+def _capture_qprc_settings(monkeypatch) -> list:
+    """Record the settings that reach the dense or sparse QPRC method.
+
+    Both methods are replaced by stubs that leave the data unchanged.
+
+    Args:
+        monkeypatch (pytest.MonkeyPatch): pytest fixture.
+
+    Returns:
+        list: one dict of settings per correction, with keys
+            'max_iterations' and, for the sparse method, 'threshold'.
+    """
+    calls = []
+
+    def dense(p_keys, p_vals, n, order, partitions, max_iterations, tol):
+        calls.append({'max_iterations': max_iterations})
+        return np.ones(1 << n)
+
+    def sparse(
+        b_keys, b_vals, p_keys, p_vals, order, threshold, partitions,
+        max_iterations, tol, n,
+    ):
+        calls.append(
+            {'max_iterations': max_iterations, 'threshold': threshold}
+        )
+        return b_keys, b_vals
+
+    monkeypatch.setattr(results_module, '_dense_qp_spectrum', dense)
+    monkeypatch.setattr(results_module, '_sparse_qp_correction', sparse)
+    return calls
+
+
 class TestQPReadoutCorrectionDense:
     """The dense Walsh-Hadamard path must match the sparse path."""
 
@@ -1114,34 +1146,33 @@ class TestApplyQPReadoutCorrection:
         assert results.rr_char_results is None
         assert results.confusion_matrix is not None
 
+    @pytest.mark.parametrize('via_results', [False, True])
     @pytest.mark.parametrize('n, expected', [(20, 10), (21, 1)])
     def test_default_iterations_depend_on_bitstring_length(
-        self, monkeypatch, n, expected
+        self, monkeypatch, n, expected, via_results
     ):
         # Repeated global corrections are cheap for the dense method (up
         # to 20 bits) but can exhaust memory for the sparse method.
-        calls = []
-
-        def fake(results, rr_char_results, **kwargs):
-            calls.append(kwargs)
-            return {'0' * n: 1}
-
-        monkeypatch.setattr(results_module, 'qp_readout_correction', fake)
-        Results({'0' * n: 1}, rr_char_results={'0' * n: 1})
+        calls = _capture_qprc_settings(monkeypatch)
+        state = {'0' * n: 1}
+        if via_results:
+            Results(state, rr_char_results=state)
+        else:
+            qp_readout_correction(state, state)
         assert calls[0]['max_iterations'] == expected
-        assert calls[0]['threshold'] == 1e-5
+        if n > results_module._DENSE_MAX_BITS:
+            assert calls[0]['threshold'] == 1e-5
 
-    def test_explicit_iterations_override_default(self, monkeypatch):
-        calls = []
-
-        def fake(results, rr_char_results, **kwargs):
-            calls.append(kwargs)
-            return {'0' * 21: 1}
-
-        monkeypatch.setattr(results_module, 'qp_readout_correction', fake)
-        results = Results({'0' * 21: 1})
-        results.apply_qp_readout_correction({'0' * 21: 1}, max_iterations=5)
+    @pytest.mark.parametrize('n', [20, 21])
+    def test_explicit_iterations_override_default(self, monkeypatch, n):
+        calls = _capture_qprc_settings(monkeypatch)
+        results = Results({'0' * n: 1})
+        results.apply_qp_readout_correction({'0' * n: 1}, max_iterations=5)
         assert calls[0]['max_iterations'] == 5
+
+    def test_rejects_non_positive_iterations(self):
+        with pytest.raises(ValueError, match='max_iterations'):
+            qp_readout_correction({'0': 1}, {'0': 1}, max_iterations=0)
 
     def test_forwards_order_and_iterations(self):
         p = _independent_error_dist([0.02, 0.05, 0.1])

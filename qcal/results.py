@@ -455,17 +455,14 @@ class Results:
                 which to correct before the global correction. If None,
                 partitions are only used if p_0 <= 1/2. Defaults to None.
             max_iterations (int | None, optional): maximum number of global
-                corrections. Defaults to None. If None, 10 for bitstrings of at
-                most 20 bits (where extra corrections are cheap) and 1
-                otherwise.
+                corrections. If None, 10 for bitstrings of at most 20 bits
+                (where extra corrections are cheap) and 1 otherwise.
+                Defaults to None.
             tol (float, optional): L1 distance between the residual error
                 quasi-distribution and the identity below which no further
                 global corrections are performed. Not used if
                 ``max_iterations`` is 1. Defaults to 1e-3.
         """
-        if max_iterations is None:
-            max_iterations = 10 if self.n_qudits <= _DENSE_MAX_BITS else 1
-
         # Always correct the raw results so that repeated calls do not
         # compound the correction
         self._results = copy.deepcopy(self.__raw_results)
@@ -1068,9 +1065,9 @@ def qp_readout_correction(
     rr_char_results:  Results | Dict,
     order:            int = 2,
     clip_to_zero:     bool = True,
-    threshold:        float = 1e-8,
+    threshold:        float = 1e-5,
     partitions:       Sequence[Sequence[Sequence[int]]] | None = None,
-    max_iterations:   int = 10,
+    max_iterations:   int | None = None,
     tol:              float = 1e-3,
 ) -> Dict:
     """Quasi-probabilistic readout correction (QPRC).
@@ -1140,7 +1137,9 @@ def qp_readout_correction(
             less than or equal to this value are discarded when constructing
             the inverse. This bounds the growth of the support for
             ``order > 1``. Only used for bitstrings longer than 20 bits.
-            Defaults to 1e-8.
+            With more than about 1e5 shots, a lower threshold (e.g. 1e-6)
+            may be more accurate, at the cost of more memory and time.
+            Defaults to 1e-5.
         partitions (Sequence[Sequence[Sequence[int]]] | None, optional):
             levels of disjoint partitions of bitstring indices over which to
             correct before the global correction, e.g.
@@ -1148,10 +1147,13 @@ def qp_readout_correction(
             the same convention as ``Results.marginalize``. If None, no
             partitions are used if p_0 > 1/2; otherwise, partitions of size
             1, 2, 4, ... of adjacent indices are used. Defaults to None.
-        max_iterations (int, optional): maximum number of global
+        max_iterations (int | None, optional): maximum number of global
             corrections. A warning is logged if the residual error has not
             converged to within ``tol`` after this many, unless this is 1
-            (a single global correction). Defaults to 10.
+            (a single global correction). If None, 10 for bitstrings of at
+            most 20 bits (where repeated corrections are cheap) and 1
+            otherwise (where each repetition costs far more than the first
+            correction). Defaults to None.
         tol (float, optional): L1 distance between the residual error
             quasi-distribution and the identity below which no further
             global corrections are performed. Defaults to 1e-3.
@@ -1168,7 +1170,7 @@ def qp_readout_correction(
     """
     if order < 1:
         raise ValueError('order must be >= 1!')
-    if max_iterations < 1:
+    if max_iterations is not None and max_iterations < 1:
         raise ValueError('max_iterations must be >= 1!')
 
     # Encode each bitstring as an integer so that bitwise addition mod 2
@@ -1181,6 +1183,8 @@ def qp_readout_correction(
             f'Bitstring length of the results ({n}) does not match that of'
             f' the RR char results ({n_rr_char})!'
         )
+    if max_iterations is None:
+        max_iterations = 10 if n <= _DENSE_MAX_BITS else 1
 
     # Under RR, measuring the all-zero state yields the error bitstring
     # directly, so the normalized RR results are the error distribution p.
@@ -1540,7 +1544,10 @@ def _xor_convolve(
             distribution.
         vals2 (np.ndarray): values of the second distribution.
         threshold (float, optional): entries with magnitude less than or
-            equal to this value are discarded. Defaults to 0.
+            equal to this value are discarded. Parts of an entry computed
+            in different chunks are pruned at threshold divided by the
+            number of chunks before they are summed, which changes the
+            retained entries by less than ``threshold``. Defaults to 0.
         max_size (int, optional): maximum number of elements in each chunk
             of the outer product. Defaults to 2**22.
 
@@ -1551,12 +1558,21 @@ def _xor_convolve(
         return keys1[:0], vals1[:0]
 
     rows = max(1, max_size // len(keys2))
+    starts = range(0, len(keys1), rows)
+    # Each chunk is pruned before all chunks are merged, so that memory is
+    # bounded by the size of the result rather than by that of the outer
+    # product. Every bitstring receives at most one part from each chunk,
+    # so pruning parts at threshold / (number of chunks) discards only
+    # bitstrings that the final pruning would also discard, and changes
+    # every other one by less than the threshold.
+    chunk_threshold = threshold / len(starts)
     chunks = [
         _xor_reduce(
             np.bitwise_xor.outer(keys1[i:i + rows], keys2).ravel(),
             np.multiply.outer(vals1[i:i + rows], vals2).ravel(),
+            chunk_threshold,
         )
-        for i in range(0, len(keys1), rows)
+        for i in starts
     ]
     return _xor_reduce(
         np.concatenate([k for k, _ in chunks]),
@@ -1601,35 +1617,34 @@ def _sparse_qp_correction(
             (quasi-)counts.
     """
     for blocks in partitions:
-        # The local inverses act on disjoint bits, so their XOR convolution
-        # is their tensor product: Q = q_S1 q_S2 ... q_Sk
-        Q_keys = np.zeros(1, dtype=p_keys.dtype)
-        Q_vals = np.ones(1)
+        # Zeroing all bits outside of a block marginalizes p over the block,
+        # while keeping its bitstrings embedded in the full space. Every
+        # marginal of this level is taken from the same p.
+        marginals = []
         for block in blocks:
-            # Zeroing all bits outside of the block marginalizes p over the
-            # block, while keeping its bitstrings embedded in the full space
             mask = sum(1 << (n - 1 - i) for i in block)
             if p_keys.dtype != object:
                 mask = p_keys.dtype.type(mask)
-            m_keys, m_vals = _xor_reduce(p_keys & mask, p_vals)
-            q_keys, q_vals = _qp_inverse(
-                m_keys, m_vals, order, threshold, block
+            marginals.append(
+                (block, *_xor_reduce(p_keys & mask, p_vals))
             )
-            Q_keys, Q_vals = _xor_convolve(
-                Q_keys, Q_vals, q_keys, q_vals, threshold
-            )
-        Q_vals = Q_vals / Q_vals.sum()
 
-        # Apply Q to both the data and the error distribution. The latter
-        # becomes the residual error quasi-distribution p' = Q p, which is
-        # closer to the identity, so that larger partitions can be inverted
-        # next. Negligible counts are dropped to bound the data's support.
-        b_keys, b_vals = _xor_convolve(
-            b_keys, b_vals, Q_keys, Q_vals, threshold * b_vals.sum()
-        )
-        p_keys, p_vals = _xor_convolve(
-            p_keys, p_vals, Q_keys, Q_vals, threshold
-        )
+        # The local inverses act on disjoint bits, so applying them one by
+        # one is equivalent to applying their tensor product Q = q_S1 q_S2
+        # ... q_Sk, which is never constructed: its support grows
+        # exponentially with the number of blocks. Each is applied to both
+        # the data and the error distribution. The latter becomes the
+        # residual error quasi-distribution p' = Q p, which is closer to the
+        # identity, so that larger partitions can be inverted next.
+        # Negligible counts are dropped to bound the data's support.
+        cutoff = threshold * b_vals.sum()
+        for block, m_keys, m_vals in marginals:
+            b_keys, b_vals = _apply_qp_series(
+                b_keys, b_vals, m_keys, m_vals, order, cutoff, block
+            )
+            p_keys, p_vals = _apply_qp_series(
+                p_keys, p_vals, m_keys, m_vals, order, threshold, block
+            )
 
     # Global correction over all qubits. This is repeated on the residual
     # error quasi-distribution until it sufficiently approximates the
@@ -1673,6 +1688,7 @@ def _apply_qp_series(
     p_vals: np.ndarray,
     order:  int,
     cutoff: float = 0.,
+    block:  Tuple[int] | None = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Apply the order-k quasi-probabilistic inverse of p to sparse data.
 
@@ -1713,6 +1729,8 @@ def _apply_qp_series(
         order (int): order k of the inverse.
         cutoff (float, optional): entries with magnitude less than or equal
             to this value are discarded. Defaults to 0.
+        block (Tuple[int] | None, optional): bitstring indices over which p
+            is defined, used only for error messages. Defaults to None.
 
     Returns:
         Tuple[np.ndarray, np.ndarray]: keys and values of the corrected
@@ -1723,7 +1741,7 @@ def _apply_qp_series(
     """
     is_zero = p_keys == 0
     p0 = p_vals[is_zero].sum()
-    _check_p0(p0)
+    _check_p0(p0, block)
 
     e_keys, e_vals = p_keys[~is_zero], -p_vals[~is_zero] / p0
     s = e_vals.sum()
