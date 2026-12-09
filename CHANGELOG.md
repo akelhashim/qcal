@@ -162,6 +162,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `qp_readout_correction` keeps its previous defaults.
 - QP readout correction no longer warns that it did not converge when
   `max_iterations=1`, since a single correction was requested.
+- `qp_readout_correction` uses less memory and time for bitstrings
+  longer than 20 bits: the inverse is applied to the data term by term
+  instead of being constructed first. Without `threshold`, the results
+  are unchanged. With it, they are closer to the exact correction than
+  before, e.g. about half the error at `threshold=1e-5`.
 
 ### Deprecated
 

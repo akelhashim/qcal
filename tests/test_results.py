@@ -1005,6 +1005,59 @@ class TestQPReadoutCorrectionDense:
             )
 
 
+class TestApplyQPSeries:
+    """Applying the series term by term must match applying q^(k)."""
+
+    @pytest.mark.parametrize('order', [1, 2, 3])
+    def test_matches_constructed_inverse(self, order):
+        data, rr = _random_qprc_inputs(6, 0.05, 0.02, seed=order)
+        b_keys, b_vals, _ = results_module._to_xor_arrays(data)
+        p_keys, p_vals, _ = results_module._to_xor_arrays(rr)
+        p_vals = p_vals / p_vals.sum()
+
+        keys, vals = results_module._apply_qp_series(
+            b_keys, b_vals, p_keys, p_vals, order
+        )
+        q = results_module._qp_inverse(p_keys, p_vals, order)
+        ref_keys, ref_vals = results_module._xor_convolve(
+            b_keys, b_vals, *q
+        )
+        got = dict(zip(keys.tolist(), vals, strict=True))
+        ref = dict(zip(ref_keys.tolist(), ref_vals, strict=True))
+        for k in set(got) | set(ref):
+            assert got.get(k, 0.) == pytest.approx(
+                ref.get(k, 0.), abs=1e-6 * b_vals.sum()
+            )
+
+    def test_no_errors_is_identity(self):
+        b = np.array([3, 5], dtype=np.uint64), np.array([10., 20.])
+        p = np.array([0], dtype=np.uint64), np.array([1.])
+        keys, vals = results_module._apply_qp_series(*b, *p, order=2)
+        assert keys.tolist() == [3, 5]
+        assert vals.tolist() == [10., 20.]
+
+    def test_low_all_zero_probability_raises(self):
+        b = np.array([0], dtype=np.uint64), np.array([1.])
+        p = np.array([0, 1], dtype=np.uint64), np.array([0.4, 0.6])
+        with pytest.raises(ValueError, match='greater than 0.5'):
+            results_module._apply_qp_series(*b, *p, order=1)
+
+    def test_pruned_series_is_close_to_dense(self, monkeypatch):
+        # Pruning each term of the series (threshold > 0) only discards
+        # negligible contributions to the corrected counts.
+        data, rr = _random_qprc_inputs(12, 0.02, 0.01, seed=3)
+        kwargs = {'max_iterations': 1, 'clip_to_zero': False}
+        dense = qp_readout_correction(data, rr, **kwargs)
+        monkeypatch.setattr(results_module, '_DENSE_MAX_BITS', 0)
+        sparse = qp_readout_correction(data, rr, threshold=1e-8, **kwargs)
+        n_shots = sum(data.values())
+        l1 = sum(
+            abs(dense.get(k, 0) - sparse.get(k, 0))
+            for k in set(dense) | set(sparse)
+        )
+        assert l1 / n_shots < 1e-6
+
+
 class TestApplyQPReadoutCorrection:
 
     def test_constructor_applies_correction(self):

@@ -446,7 +446,10 @@ class Results:
                 counts to zero. Defaults to True.
             threshold (float, optional): quasi-probabilities with magnitude
                 less than or equal to this value are discarded when
-                constructing the inverse. Defaults to 1e-5.
+                constructing the inverse. Only used for bitstrings longer
+                than 20 bits. With more than about 1e5 shots, a lower
+                threshold (e.g. 1e-6) may be more accurate, at the cost of
+                more memory and time. Defaults to 1e-5.
             partitions (Sequence[Sequence[Sequence[int]]] | None, optional):
                 levels of disjoint partitions of bitstring indices over
                 which to correct before the global correction. If None,
@@ -1634,10 +1637,17 @@ def _sparse_qp_correction(
     # from the identity (e.g. after correcting over partitions in the
     # presence of correlated errors).
     for _ in range(max_iterations):
-        q_keys, q_vals = _qp_inverse(p_keys, p_vals, order, threshold)
-        b_keys, b_vals = _xor_convolve(
-            b_keys, b_vals, q_keys, q_vals, threshold * b_vals.sum()
+        # Apply the inverse to the data term by term, without constructing
+        # it: its support grows as the cube of p's (for order 2), whereas
+        # the terms applied to the data are pruned as they become negligible
+        b_keys, b_vals = _apply_qp_series(
+            b_keys, b_vals, p_keys, p_vals, order, threshold * b_vals.sum()
         )
+        # The residual error is only needed to decide whether to repeat the
+        # correction, so it is not computed for a single correction
+        if max_iterations == 1:
+            break
+        q_keys, q_vals = _qp_inverse(p_keys, p_vals, order, threshold)
         p_keys, p_vals = _xor_convolve(
             p_keys, p_vals, q_keys, q_vals, threshold
         )
@@ -1654,6 +1664,85 @@ def _sparse_qp_correction(
         _warn_not_converged(max_iterations, residual, tol)
 
     return b_keys, b_vals
+
+
+def _apply_qp_series(
+    b_keys: np.ndarray,
+    b_vals: np.ndarray,
+    p_keys: np.ndarray,
+    p_vals: np.ndarray,
+    order:  int,
+    cutoff: float = 0.,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Apply the order-k quasi-probabilistic inverse of p to sparse data.
+
+    Computes b * q^(k) = c * sum_{j=0}^{2k-1} b * E^j with E = -e / p0,
+    without constructing q^(k). Each term is obtained from the previous one
+    as b * E^(j+1) = (b * E^j) * E, so that every step costs |b * E^j| |E|
+    rather than |b| |q^(k)|, where q^(k) has up to |E|^(2k-1) entries. The
+    normalization c = 1 / sum_{j<2k} s^j, where s = sum(E) = -(1 - p0) /
+    p0, is that of the untruncated series, so that the result is identical
+    to b * q^(k) (``_qp_inverse``) if nothing is pruned.
+
+    Entries of each term with magnitude less than or equal to ``cutoff``
+    are discarded before the next term is computed. Since every entry of E
+    has magnitude at most (1 - p0) / p0 < 1, as do all of them combined, a
+    discarded entry v changes the result by at most |v| p0 / (2 p0 - 1) in
+    L1 norm.
+
+    Example:
+        A single bit flips with probability 0.1. Measuring '1' 1000 times
+        yields 900 '1's and 100 '0's. With E = {'1': -1/9} and
+        c = 1 / (1 - 1/9) = 9/8::
+
+            j = 0:  b         = {'0': 100,    '1': 900}
+            j = 1:  b * E     = {'0': -100,   '1': -11.1}
+            sum * c           = {'0': 0,      '1': 1000}
+
+        >>> b = np.array([0, 1], dtype=np.uint64), np.array([100., 900.])
+        >>> p = np.array([0, 1], dtype=np.uint64), np.array([0.9, 0.1])
+        >>> keys, vals = _apply_qp_series(*b, *p, order=1, cutoff=1e-6)
+        >>> keys.tolist(), np.round(vals, 6).tolist()
+        ([1], [1000.0])
+
+    Args:
+        b_keys (np.ndarray): integer-encoded data bitstrings.
+        b_vals (np.ndarray): data (quasi-)counts.
+        p_keys (np.ndarray): integer-encoded error bitstrings.
+        p_vals (np.ndarray): normalized error (quasi-)probabilities.
+        order (int): order k of the inverse.
+        cutoff (float, optional): entries with magnitude less than or equal
+            to this value are discarded. Defaults to 0.
+
+    Returns:
+        Tuple[np.ndarray, np.ndarray]: keys and values of the corrected
+            data.
+
+    Raises:
+        ValueError: if p0 <= 1/2.
+    """
+    is_zero = p_keys == 0
+    p0 = p_vals[is_zero].sum()
+    _check_p0(p0)
+
+    e_keys, e_vals = p_keys[~is_zero], -p_vals[~is_zero] / p0
+    s = e_vals.sum()
+    norm = sum(s ** j for j in range(2 * order))
+
+    t_keys, t_vals = b_keys, b_vals
+    keys, vals = [t_keys], [t_vals]
+    if len(e_keys) > 0:
+        for _ in range(2 * order - 1):
+            t_keys, t_vals = _xor_convolve(
+                t_keys, t_vals, e_keys, e_vals, cutoff
+            )
+            if len(t_keys) == 0:
+                break
+            keys.append(t_keys)
+            vals.append(t_vals)
+    return _xor_reduce(
+        np.concatenate(keys), np.concatenate(vals) / norm, cutoff
+    )
 
 
 @lru_cache(maxsize=16)
