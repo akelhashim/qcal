@@ -618,6 +618,36 @@ class TestGSTSavedSummary:
             )
         for ext in ('png', 'pdf', 'svg'):
             assert (save_path / f'error_budget.{ext}').exists()
+            for mode in ('Target', 'fullTP'):  # PTMs
+                assert (save_path / f'{mode}.{ext}').exists()
+
+
+class TestGSTPlot:
+
+    def test_only_plotly_figures_without_save_data(
+        self, hessian_gst, monkeypatch
+    ):
+        # The matplotlib figures are only made to be saved.
+        monkeypatch.setattr(settings.Settings, 'save_data', False)
+
+        def no_matplotlib(*args, **kwargs):
+            raise AssertionError('made a matplotlib figure')
+
+        monkeypatch.setattr(
+            'qcal.characterization.tomography.gst.plt.subplots',
+            no_matplotlib,
+        )
+        shown = []
+        monkeypatch.setattr(
+            go.Figure, 'show', lambda fig, *args, **kwargs: shown.append(fig)
+        )
+        hessian_gst.plot()
+        # The error budget, then the PTMs of each mode.
+        assert len(shown) == 1 + len(hessian_gst.models)
+        heatmaps = [t for t in shown[-1].data if t.type == 'heatmap']
+        assert len(heatmaps) == len(hessian_gst.ptm[FIT_MODES[-1]])
+        # PTM error bars are in the hover text.
+        assert heatmaps[0].customdata is not None
 
 
 def _cz_with_errors(rates):

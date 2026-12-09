@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from enum import StrEnum
 from functools import cache, cached_property, partial
 from itertools import combinations
-from typing import Any, Callable, Dict, List, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -155,6 +155,14 @@ _ONE_SIGMA_CONFIDENCE_LEVEL = 100 * (2 * norm.cdf(1) - 1)
 # Confidence level (%) of the Hessian confidence intervals in the HTML
 # report.
 _REPORT_CONFIDENCE_LEVEL = 95.0
+# Pauli labels of the rows/columns of a PTM, by its size.
+_PTM_PAULI_LABELS = {
+    4: ['I', 'X', 'Y', 'Z'],
+    16: [
+        'II', 'IX', 'IY', 'IZ', 'XI', 'XX', 'XY', 'XZ',
+        'YI', 'YX', 'YY', 'YZ', 'ZI', 'ZX', 'ZY', 'ZZ'
+    ],
+}
 
 
 class GSTMode(StrEnum):
@@ -1291,169 +1299,27 @@ def GST(
             print("\n")
             self.plot_error_budget()
 
+            # The interactive plotly figures are always shown; the
+            # matplotlib figures are only made to be saved.
             save_path = self._data_manager._save_path
-            basis_state = {
-                4: ['I', 'X', 'Y', 'Z'],
-                16: [
-                    'II', 'IX', 'IY', 'IZ', 'XI', 'XX', 'XY', 'XZ',
-                    'YI', 'YX', 'YY', 'YZ', 'ZI', 'ZX', 'ZY', 'ZZ'
-                ]
-            }
-            max_ncols = {4: 3, 16: 2} # PTM shape: number of columns
-            size = {4: 5, 16: 7.5}    # PTM shape: size of each row/column
-
             for model, gateset in self.ptm.items():
                 gates = list(gateset.keys())
                 ptms = list(gateset.values())
-                nrows, ncols = calculate_nrows_ncols(
-                    len(gateset), max_ncols=max_ncols[ptms[0].shape[0]]
-                )
-
-                # Matplotlib plot
-                figsize = (
-                    size[ptms[0].shape[0]] * ncols,
-                    size[ptms[0].shape[0]] * nrows
-                )
-                fig, axes = plt.subplots(
-                    nrows, ncols, figsize=figsize, layout='constrained'
-                )
-                fig.suptitle(model, fontsize=15)
-
-                # Plotly plot
-                pfig = make_subplots(
-                    rows=nrows,
-                    cols=ncols,
-                    # title=model,
-                    vertical_spacing=0.15,
-                    horizontal_spacing=0.05,
-                    subplot_titles=gates
-                )
-                pfig.update_annotations(font_size=12, yshift=5)
-                pfig.update_layout(margin={'t': 100})
-
-                k = -1
-                for i in range(nrows):
-                    for j in range(ncols):
-                        k += 1
-
-                        if len(gates) == 1:
-                            ax = axes
-                        elif axes.ndim == 1:
-                            ax = axes[j]
-                        elif axes.ndim == 2:
-                            ax = axes[i,j]
-
-                        if k < len(gates):
-                            gate = gates[k]
-                            # Arrays of ufloats for modes with error bars
-                            has_errors = ptms[k].dtype == object
-                            ptm = unumpy.nominal_values(ptms[k])
-
-                            # Matplotlib plot
-                            im = ax.imshow(ptm, cmap='RdBu', vmin=-1, vmax=1)
-                            ax.set_xticks(
-                                range(ptm.shape[0]), basis_state[ptm.shape[0]],
-                                fontsize=12
-                            )
-                            ax.set_yticks(
-                                range(ptm.shape[1]), basis_state[ptm.shape[1]],
-                                fontsize=12
-                            )
-                            # fig.colorbar(im, ax=ax)
-                            divider = make_axes_locatable(ax)
-                            cax = divider.append_axes(
-                                "right", size="3%", pad=0.05
-                            )
-                            cb = fig.colorbar(im, cax=cax)
-                            cb.set_ticks([-1, 0, 1])
-                            cb.set_ticklabels(['-1', '0', '1'])
-                            # Add text annotations
-                            for m in range(ptm.shape[0]):
-                                for n in range(ptm.shape[1]):
-                                    value = ptm[m, n]
-                                    ax.text(
-                                        n, m,
-                                        f"{value:.2f}",
-                                        ha='center',
-                                        va='center',
-                                        color='w' if abs(value) > 0.5 else 'k'
-                                    )
-                            ax.set_title(gate)
-
-                            # Plotly plot
-                            hover = {}
-                            if has_errors:
-                                hover = {
-                                    'customdata': unumpy.std_devs(ptms[k]),
-                                    'hovertemplate': (
-                                        '%{y}, %{x}: %{z:.4f} '
-                                        '± %{customdata:.4f}'
-                                        '<extra></extra>'
-                                    ),
-                                }
-                            pfig.add_trace(
-                                go.Heatmap(
-                                    z=ptm,
-                                    x=basis_state[ptm.shape[0]],
-                                    y=basis_state[ptm.shape[1]],
-                                    coloraxis="coloraxis",
-                                    **hover
-                                ),
-                                row=i + 1,
-                                col=j + 1
-                            )
-                            pfig.update_yaxes(
-                                categoryorder="array",
-                                categoryarray=list(
-                                    reversed(basis_state[ptm.shape[1]])
-                                ),
-                                row=i + 1,
-                                col=j + 1
-                            )
-
-                        else:
-                            ax.axis('off')
-                            pfig.update_xaxes(
-                                visible=False, row=i + 1, col=j + 1
-                            )
-                            pfig.update_yaxes(
-                                visible=False, row=i + 1, col=j + 1
-                            )
-
-                pfig.update_layout(
-                    coloraxis={
-                        'colorscale': 'RdBu',
-                        'cmin': -1,
-                        'cmax': 1,
-                        'colorbar': {'title': 'Value'}
-                    },
-                    height=350 * nrows + 50,
-                    width=350 * ncols
-                )
-                pfig.update_layout(
-                    title={'text': model, 'pad': {'t': 10, 'b': 10}},
-                    margin={'t': 100}
-                )
-                save_properties = {
+                _ptm_plotly_figure(model, gates, ptms).show(config={
                     'toImageButtonOptions': {
-                        'format': 'png', # one of png, svg, jpeg, webp
-                        'filename': 'qpu_layout',
-                        # 'height': 500,
-                        # 'width': 1000,
-                        'scale': 10
+                        'format': 'png',
+                        'filename': model.replace(' ', ''),
+                        'scale': 10,
                     }
-                }
-                pfig.show(config=save_properties)
-                # pfig.show()
+                })
 
                 if Settings.save_data:
-                    fig.savefig(
-                        save_path + f"{model.replace(' ', '')}.png",
-                        dpi=600
-                    )
-                    fig.savefig(save_path + f"{model.replace(' ', '')}.pdf")
-                    fig.savefig(save_path + f"{model.replace(' ', '')}.svg")
-                plt.close(fig)
+                    fig = _ptm_matplotlib_figure(model, gates, ptms)
+                    name = save_path + model.replace(' ', '')
+                    fig.savefig(name + '.png', dpi=600)
+                    fig.savefig(name + '.pdf')
+                    fig.savefig(name + '.svg')
+                    plt.close(fig)
 
         def plot_error_budget(self) -> None:
             """Plot the error budget of each gate, for each fitted mode.
@@ -1474,151 +1340,38 @@ def GST(
             if not modes:
                 return
             budget = self.error_budget
-            save_path = self._data_manager._save_path
-
-            n_gates = max(
-                len(budget.loc[mode].index.unique('Gate')) for mode in modes
-            )
-            fig, axes = plt.subplots(
-                1, len(modes), squeeze=False, sharey=True, layout='constrained',
-                figsize=(max(4, 0.9 * n_gates + 2) * len(modes), 4.5),
-            )
-            pfig = make_subplots(
-                rows=1, cols=len(modes), shared_yaxes=True,
-                subplot_titles=modes, horizontal_spacing=0.05,
-            )
-
-            for k, mode in enumerate(modes):
-                ax = axes[0, k]
+            panels = []
+            for mode in modes:
                 gates, segments = _error_budget_segments(budget, mode)
-                x = np.arange(len(gates))
-                n_shades = len(_support_names(self.models[mode]))
-                shades = np.linspace(0.4, 0.8, n_shades)
-                colors = {
-                    'S': plt.cm.Oranges(shades),
-                    'H': plt.cm.Blues(shades),
-                    'C+A': plt.cm.Greens(shades),
-                }
-                positive = np.zeros(len(gates))
-                negative = np.zeros(len(gates))
-                for i, (typ, support, segment) in enumerate(segments):
-                    values = 100 * unumpy.nominal_values(segment)  # %
-                    errs = 100 * unumpy.std_devs(segment)
-                    color = colors[typ][i % n_shades]
-                    name = f'{_BUDGET_TYPE_NAMES[typ]} {support}'
-                    bottom = np.where(values >= 0, positive, negative)
-                    ax.bar(
-                        x, values, bottom=bottom, width=_BUDGET_BAR_WIDTH,
-                        color=color, label=name if k == 0 else None,
+                lines = [
+                    (label, dash, [
+                        getattr(self, metric)[mode][g] for g in gates
+                    ])
+                    for metric, dash, label in (
+                        ('total_error', 'solid', 'Total Error'),
+                        ('generator_infidelity', 'dash',
+                         'Generator Infidelity'),
                     )
-                    positive += np.where(values >= 0, values, 0)
-                    negative += np.where(values < 0, values, 0)
-                    pfig.add_trace(
-                        go.Bar(
-                            x=x, y=values, name=name, customdata=gates,
-                            width=_BUDGET_BAR_WIDTH,
-                            marker_color=to_hex(color),
-                            legendgroup=name, showlegend=k == 0,
-                            hovertext=[
-                                _hover_text(gate, name, value, err)
-                                for gate, value, err
-                                in zip(gates, values, errs, strict=True)
-                            ],
-                            hovertemplate='%{hovertext}<extra></extra>',
-                        ),
-                        row=1, col=k + 1,
-                    )
+                ]
+                panels.append(_BudgetPanel(
+                    mode, gates, segments, lines,
+                    len(_support_names(self.models[mode])),
+                ))
 
-                # Each metric is a thick line across its gate's bar: solid
-                # for the total error (the top of the bar) and dashed for
-                # the generator infidelity. In plotly, each line is drawn
-                # through 3 points (left edge, center, right edge), with
-                # None between gates and the error bar on the center.
-                half = _BUDGET_BAR_WIDTH / 2
-                line_x = np.column_stack(
-                    [x - half, x, x + half, np.full(len(x), np.nan)]
-                ).ravel()
-                for metric, dash, label in (
-                    ('total_error', 'solid', 'Total Error'),
-                    ('generator_infidelity', 'dash', 'Generator Infidelity'),
-                ):
-                    values = [getattr(self, metric)[mode][g] for g in gates]
-                    y = 100 * unumpy.nominal_values(values)
-                    err = 100 * unumpy.std_devs(values)
-                    has_err = bool(np.any(err > 0))
-                    ax.hlines(
-                        y, x - half, x + half, colors='k', linewidth=3,
-                        linestyles='solid' if dash == 'solid' else 'dashed',
-                        label=label if k == 0 else None, zorder=3,
-                    )
-                    if has_err:
-                        ax.errorbar(
-                            x, y, yerr=err, fmt='none', ecolor='k',
-                            capsize=3, zorder=3,
-                        )
-                    line_y = np.column_stack(
-                        [y, y, y, np.full(len(y), np.nan)]
-                    ).ravel()
-                    line_err = np.column_stack([
-                        np.zeros(len(err)), err, np.zeros(len(err)),
-                        np.zeros(len(err)),
-                    ]).ravel()
-                    texts = [
-                        _hover_text(gate, label, value, e)
-                        for gate, value, e in zip(gates, y, err, strict=True)
-                    ]
-                    line_text = [
-                        t for text in texts for t in (text, text, text, '')
-                    ]
-                    pfig.add_trace(
-                        go.Scatter(
-                            x=line_x, y=line_y, mode='lines', name=label,
-                            line={'color': 'black', 'width': 4, 'dash': dash},
-                            error_y={
-                                'array': line_err, 'visible': has_err,
-                                'color': 'black',
-                            },
-                            connectgaps=False,
-                            legendgroup=label, showlegend=k == 0,
-                            hovertext=line_text,
-                            hovertemplate='%{hovertext}<extra></extra>',
-                        ),
-                        row=1, col=k + 1,
-                    )
-                pfig.update_xaxes(
-                    tickvals=x, ticktext=gates, tickangle=-45,
-                    row=1, col=k + 1,
-                )
-
-                # Zero-height segments on top of a bar make its top a
-                # sticky y-limit, which would clip the total error line.
-                ax.use_sticky_edges = False
-                ax.margins(y=0.05)
-                ax.axhline(0, color='k', linewidth=0.5)
-                ax.set_xticks(x, gates, rotation=45, ha='right')
-                ax.set_title(mode)
-            axes[0, 0].set_ylabel('Error (%)')
-            fig.legend(loc='outside right center', frameon=False)
-            fig.suptitle('Error Budget', fontsize=15)
-
-            pfig.update_layout(
-                barmode='relative',
-                title={'text': 'Error Budget'},
-                height=450,
-                width=max(450, 80 * n_gates + 200) * len(modes) + 200,
-            )
-            pfig.update_yaxes(title_text='Error (%)', row=1, col=1)
-            pfig.show(config={
+            # The interactive plotly figure is always shown; the
+            # matplotlib figure is only made to be saved.
+            _error_budget_plotly_figure(panels).show(config={
                 'toImageButtonOptions': {
                     'format': 'png', 'filename': 'error_budget', 'scale': 10
                 }
             })
-
             if Settings.save_data:
+                save_path = self._data_manager._save_path
+                fig = _error_budget_matplotlib_figure(panels)
                 fig.savefig(save_path + 'error_budget.png', dpi=600)
                 fig.savefig(save_path + 'error_budget.pdf')
                 fig.savefig(save_path + 'error_budget.svg')
-            plt.close(fig)
+                plt.close(fig)
 
         def final(self) -> None:
             """Final method."""
@@ -3839,6 +3592,322 @@ def _hover_text(gate: str, name: str, value: float, err: float) -> str:
     if err > 0:
         text += f' ± {err:.4f}'
     return text + '%'
+
+
+class _BudgetPanel(NamedTuple):
+    """Data of one mode's panel in the error budget plot.
+
+    Attributes:
+        mode (str): GST mode (the panel title).
+        gates (List[str]): gate labels, one bar each.
+        segments (List[Tuple[str, str, NDArray]]): the (type, support,
+            contribution of each gate) bar segments, from
+            ``_error_budget_segments``.
+        lines (List[Tuple[str, str, List[float | UFloat]]]): the (label,
+            plotly dash style, value of each gate) of the total error and
+            generator infidelity lines.
+        n_supports (int): number of supports, i.e. shades of each type.
+    """
+
+    mode: str
+    gates: List[str]
+    segments: List[Tuple[str, str, NDArray]]
+    lines: List[Tuple[str, str, List[float | UFloat]]]
+    n_supports: int
+
+
+def _budget_colors(panel: _BudgetPanel) -> List[Tuple[float, ...]]:
+    """RGBA color of each bar segment of an error budget panel.
+
+    Each type has its own colormap (S orange, H blue, C+A green), with one
+    shade per support.
+
+    Args:
+        panel (_BudgetPanel): error budget panel.
+
+    Returns:
+        List[Tuple[float, ...]]: the color of each segment.
+    """
+    shades = np.linspace(0.4, 0.8, panel.n_supports)
+    colormaps = {
+        'S': plt.cm.Oranges, 'H': plt.cm.Blues, 'C+A': plt.cm.Greens
+    }
+    return [
+        colormaps[typ](shades[i % panel.n_supports])
+        for i, (typ, _, _) in enumerate(panel.segments)
+    ]
+
+
+def _error_budget_plotly_figure(panels: List[_BudgetPanel]) -> go.Figure:
+    """Interactive (plotly) figure of the error budget.
+
+    Each metric is a thick line across its gate's bar, drawn through 3
+    points (left edge, center, right edge) with a gap (NaN) between gates,
+    and with the error bar on the center point. The x axis is numeric
+    (bar centers at 0, 1, ...), with the gates as tick labels.
+
+    Args:
+        panels (List[_BudgetPanel]): one panel per mode.
+
+    Returns:
+        go.Figure: the figure.
+    """
+    fig = make_subplots(
+        rows=1, cols=len(panels), shared_yaxes=True,
+        subplot_titles=[panel.mode for panel in panels],
+        horizontal_spacing=0.05,
+    )
+    half = _BUDGET_BAR_WIDTH / 2
+    for k, panel in enumerate(panels):
+        gates = panel.gates
+        x = np.arange(len(gates))
+        for (typ, support, segment), color in zip(
+            panel.segments, _budget_colors(panel), strict=True
+        ):
+            values = 100 * unumpy.nominal_values(segment)  # %
+            errs = 100 * unumpy.std_devs(segment)
+            name = f'{_BUDGET_TYPE_NAMES[typ]} {support}'
+            fig.add_trace(
+                go.Bar(
+                    x=x, y=values, name=name, customdata=gates,
+                    width=_BUDGET_BAR_WIDTH, marker_color=to_hex(color),
+                    legendgroup=name, showlegend=k == 0,
+                    hovertext=[
+                        _hover_text(gate, name, value, err)
+                        for gate, value, err
+                        in zip(gates, values, errs, strict=True)
+                    ],
+                    hovertemplate='%{hovertext}<extra></extra>',
+                ),
+                row=1, col=k + 1,
+            )
+
+        gap = np.full(len(x), np.nan)
+        line_x = np.column_stack([x - half, x, x + half, gap]).ravel()
+        for label, dash, values in panel.lines:
+            y = 100 * unumpy.nominal_values(values)
+            err = 100 * unumpy.std_devs(values)
+            zeros = np.zeros(len(err))
+            texts = [
+                _hover_text(gate, label, value, e)
+                for gate, value, e in zip(gates, y, err, strict=True)
+            ]
+            fig.add_trace(
+                go.Scatter(
+                    x=line_x,
+                    y=np.column_stack([y, y, y, gap]).ravel(),
+                    mode='lines', name=label,
+                    line={'color': 'black', 'width': 4, 'dash': dash},
+                    error_y={
+                        'array': np.column_stack(
+                            [zeros, err, zeros, zeros]
+                        ).ravel(),
+                        'visible': bool(np.any(err > 0)),
+                        'color': 'black',
+                    },
+                    connectgaps=False,
+                    legendgroup=label, showlegend=k == 0,
+                    hovertext=[
+                        t for text in texts for t in (text, text, text, '')
+                    ],
+                    hovertemplate='%{hovertext}<extra></extra>',
+                ),
+                row=1, col=k + 1,
+            )
+        fig.update_xaxes(
+            tickvals=x, ticktext=gates, tickangle=-45, row=1, col=k + 1
+        )
+
+    n_gates = max(len(panel.gates) for panel in panels)
+    fig.update_layout(
+        barmode='relative',
+        title={'text': 'Error Budget'},
+        height=450,
+        width=max(450, 80 * n_gates + 200) * len(panels) + 200,
+    )
+    fig.update_yaxes(title_text='Error (%)', row=1, col=1)
+    return fig
+
+
+def _error_budget_matplotlib_figure(
+    panels: List[_BudgetPanel]
+) -> plt.Figure:
+    """Static (matplotlib) figure of the error budget, for saving.
+
+    The same plot as ``_error_budget_plotly_figure``: stacked bars, with
+    positive and negative segments stacked separately, and the metrics
+    as thick horizontal lines across the bars.
+
+    Args:
+        panels (List[_BudgetPanel]): one panel per mode.
+
+    Returns:
+        plt.Figure: the figure. The caller closes it.
+    """
+    n_gates = max(len(panel.gates) for panel in panels)
+    fig, axes = plt.subplots(
+        1, len(panels), squeeze=False, sharey=True, layout='constrained',
+        figsize=(max(4, 0.9 * n_gates + 2) * len(panels), 4.5),
+    )
+    half = _BUDGET_BAR_WIDTH / 2
+    for k, panel in enumerate(panels):
+        ax = axes[0, k]
+        x = np.arange(len(panel.gates))
+        positive = np.zeros(len(x))
+        negative = np.zeros(len(x))
+        for (typ, support, segment), color in zip(
+            panel.segments, _budget_colors(panel), strict=True
+        ):
+            values = 100 * unumpy.nominal_values(segment)  # %
+            ax.bar(
+                x, values, width=_BUDGET_BAR_WIDTH, color=color,
+                bottom=np.where(values >= 0, positive, negative),
+                label=f'{_BUDGET_TYPE_NAMES[typ]} {support}'
+                if k == 0 else None,
+            )
+            positive += np.where(values >= 0, values, 0)
+            negative += np.where(values < 0, values, 0)
+
+        for label, dash, values in panel.lines:
+            y = 100 * unumpy.nominal_values(values)
+            err = 100 * unumpy.std_devs(values)
+            ax.hlines(
+                y, x - half, x + half, colors='k', linewidth=3,
+                linestyles='solid' if dash == 'solid' else 'dashed',
+                label=label if k == 0 else None, zorder=3,
+            )
+            if np.any(err > 0):
+                ax.errorbar(
+                    x, y, yerr=err, fmt='none', ecolor='k', capsize=3,
+                    zorder=3,
+                )
+
+        # Zero-height segments on top of a bar make its top a sticky
+        # y-limit, which would clip the total error line.
+        ax.use_sticky_edges = False
+        ax.margins(y=0.05)
+        ax.axhline(0, color='k', linewidth=0.5)
+        ax.set_xticks(x, panel.gates, rotation=45, ha='right')
+        ax.set_title(panel.mode)
+    axes[0, 0].set_ylabel('Error (%)')
+    fig.legend(loc='outside right center', frameon=False)
+    fig.suptitle('Error Budget', fontsize=15)
+    return fig
+
+
+def _ptm_plotly_figure(
+    model: str, gates: List[str], ptms: List[NDArray]
+) -> go.Figure:
+    """Interactive (plotly) heatmaps of the PTMs of one mode.
+
+    With error bars (arrays of ufloats), the hover text shows each
+    entry's 1 sigma error.
+
+    Args:
+        model (str): GST mode (the title).
+        gates (List[str]): gate labels.
+        ptms (List[NDArray]): the PTM of each gate.
+
+    Returns:
+        go.Figure: the figure.
+    """
+    dim = ptms[0].shape[0]
+    labels = _PTM_PAULI_LABELS[dim]
+    nrows, ncols = calculate_nrows_ncols(
+        len(gates), max_ncols={4: 3, 16: 2}[dim]
+    )
+    fig = make_subplots(
+        rows=nrows, cols=ncols, vertical_spacing=0.15,
+        horizontal_spacing=0.05, subplot_titles=gates,
+    )
+    fig.update_annotations(font_size=12, yshift=5)
+    for k in range(nrows * ncols):
+        row, col = k // ncols + 1, k % ncols + 1
+        if k >= len(gates):
+            fig.update_xaxes(visible=False, row=row, col=col)
+            fig.update_yaxes(visible=False, row=row, col=col)
+            continue
+        hover = {}
+        if ptms[k].dtype == object:  # Arrays of ufloats with error bars
+            hover = {
+                'customdata': unumpy.std_devs(ptms[k]),
+                'hovertemplate': (
+                    '%{y}, %{x}: %{z:.4f} ± %{customdata:.4f}'
+                    '<extra></extra>'
+                ),
+            }
+        fig.add_trace(
+            go.Heatmap(
+                z=unumpy.nominal_values(ptms[k]), x=labels, y=labels,
+                coloraxis='coloraxis', **hover
+            ),
+            row=row, col=col,
+        )
+        fig.update_yaxes(
+            categoryorder='array', categoryarray=list(reversed(labels)),
+            row=row, col=col,
+        )
+    fig.update_layout(
+        coloraxis={
+            'colorscale': 'RdBu', 'cmin': -1, 'cmax': 1,
+            'colorbar': {'title': 'Value'},
+        },
+        height=350 * nrows + 50,
+        width=350 * ncols,
+        title={'text': model, 'pad': {'t': 10, 'b': 10}},
+        margin={'t': 100},
+    )
+    return fig
+
+
+def _ptm_matplotlib_figure(
+    model: str, gates: List[str], ptms: List[NDArray]
+) -> plt.Figure:
+    """Static (matplotlib) heatmaps of the PTMs of one mode, for saving.
+
+    Each entry is annotated with its (nominal) value.
+
+    Args:
+        model (str): GST mode (the title).
+        gates (List[str]): gate labels.
+        ptms (List[NDArray]): the PTM of each gate.
+
+    Returns:
+        plt.Figure: the figure. The caller closes it.
+    """
+    dim = ptms[0].shape[0]
+    labels = _PTM_PAULI_LABELS[dim]
+    size = {4: 5, 16: 7.5}[dim]  # Size of each subplot
+    nrows, ncols = calculate_nrows_ncols(
+        len(gates), max_ncols={4: 3, 16: 2}[dim]
+    )
+    fig, axes = plt.subplots(
+        nrows, ncols, squeeze=False, layout='constrained',
+        figsize=(size * ncols, size * nrows),
+    )
+    fig.suptitle(model, fontsize=15)
+    for k, ax in enumerate(axes.flat):
+        if k >= len(gates):
+            ax.axis('off')
+            continue
+        ptm = unumpy.nominal_values(ptms[k])
+        im = ax.imshow(ptm, cmap='RdBu', vmin=-1, vmax=1)
+        ax.set_xticks(range(dim), labels, fontsize=12)
+        ax.set_yticks(range(dim), labels, fontsize=12)
+        cax = make_axes_locatable(ax).append_axes(
+            'right', size='3%', pad=0.05
+        )
+        cb = fig.colorbar(im, cax=cax)
+        cb.set_ticks([-1, 0, 1])
+        cb.set_ticklabels(['-1', '0', '1'])
+        for m in range(dim):
+            for n in range(dim):
+                ax.text(
+                    n, m, f'{ptm[m, n]:.2f}', ha='center', va='center',
+                    color='w' if abs(ptm[m, n]) > 0.5 else 'k',
+                )
+        ax.set_title(gates[k])
+    return fig
 
 
 @cache
