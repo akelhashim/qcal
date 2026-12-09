@@ -27,6 +27,33 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   bottom of the file, after the public-facing functions/classes that
   use them.
 
+## Tests
+
+Write tests so a reader can tell, from the test alone, what was run and
+why the expected result is right.
+
+- Test one behavior per test, and name the test after that behavior
+  (e.g. `test_duplicate_custom_subsystems_are_added_once`).
+- Build the inputs inline and pass arguments by keyword (e.g.
+  `circuit_depths=[2, 4, 8]`, `n_randomizations=6`), rather than through
+  helpers that hide what was run. In particular, construct noise models
+  in the test, so every noise source (gate and readout) is visible.
+- When two runs are compared, write each out in its own named fixture
+  (e.g. `cb_upfront`, `cb_added`), rather than one parametrized helper
+  or a fixture that returns an unnamed tuple.
+- Give each simulation test class a docstring stating the circuit or
+  cycle, the noise, and the settings being tested.
+- Explain expected values and non-obvious inputs in a short comment,
+  e.g. why an infidelity should equal a given formula, or which part of
+  an input is invalid (`# (0, 1, 2) cuts CZ(2, 3) in half`).
+- Assert on literal expected values where practical (e.g.
+  `assert cb.subsystems == [(0, 1, 2, 3), (4,)]`), not only on
+  properties of them.
+- Test public behavior; assert on private attributes only when no
+  public accessor exists.
+- Don't change test inputs to work around a bug in the code under test.
+  Report the bug instead.
+
 ## Changelog
 
 - For any significant change (new features, changed or removed behavior,
