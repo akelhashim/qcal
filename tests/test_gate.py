@@ -196,6 +196,14 @@ class TestDunderMethods:
         assert 'Gate' in repr(gate)
         assert '(0,)' in repr(gate)
 
-    def test_str_matches_repr(self):
-        gate = Gate(X2, 0)
-        assert str(gate) == repr(gate)
+    def test_str_is_name_and_qubits(self):
+        assert str(Gate(X2, 0)) == 'Gate(0)'
+        assert str(Gate(np.eye(4), (0, 1))) == 'Gate(0, 1)'
+
+    def test_str_shows_a_non_ge_subspace(self):
+        from qcal.gates.single_qubit import X90
+        assert str(X90(0)) == 'X90(0)'
+        assert str(X90(0, subspace='EF')) == 'X90[EF](0)'
+
+    def test_repr_still_shows_the_matrix(self):
+        assert 'array(' in repr(Gate(X2, 0))

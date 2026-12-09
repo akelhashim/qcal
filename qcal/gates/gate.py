@@ -80,15 +80,24 @@ class Gate:
         ))
 
     def __str__(self) -> str:
-        """Returns information about the gate.
+        """Short label of the gate: its name and qubits.
+
+        A subspace other than 'GE' is shown in brackets after the name.
+        Parameters (e.g. rotation angles) are not shown; ``repr`` shows
+        the full matrix.
+
+        Example:
+            >>> from qcal.gates.single_qubit import X90
+            >>> from qcal.gates.two_qubit import CZ
+            >>> str(X90(0)), str(CZ((0, 1))), str(X90(2, subspace='EF'))
+            ('X90(0)', 'CZ(0, 1)', 'X90[EF](2)')
 
         Returns:
-            str: string representation of the gate.
+            str: e.g. 'X90(0)' or 'CZ(0, 1)'.
         """
-        return (
-            f'{self.qubits} ' + f'{self.name} \n' +
-            np.array_repr(np.around(self._matrix, 3)
-        ))
+        subspace = '' if self.subspace == 'GE' else f'[{self.subspace}]'
+        qubits = ', '.join(str(q) for q in self.qubits)
+        return f'{self.name}{subspace}({qubits})'
 
     def __eq__(self, other: object) -> bool:
         """Check equality between two gates.

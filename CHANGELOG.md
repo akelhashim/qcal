@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking
 
+- `str(gate)` is now a short label of a gate's name and qubits, e.g.
+  `'X90(0)'` or `'CZ(0, 1)'` (with a subspace other than 'GE' in
+  brackets, e.g. `'X90[EF](0)'`). It used to be the same as
+  `repr(gate)`, which still shows the qubits, name, and matrix.
+- GST results are labeled with qcal gate names instead of pyGSTi's:
+  e.g. `'X90(0)'` instead of `'Gxpi2:0'`, `'CZ(0, 1)'` instead of
+  `'Gcphase:0:1'`, `'I(0)'` instead of `'[]'` (the idle), and
+  `'MCM(0)'` instead of `'Iz:0'` (with members `'MCM(0).p0'`,
+  `'MCM(0).p1'`). This applies to every GST property keyed by gate
+  (e.g. `diamond_norm`, `ptm`, `error_generator`), the 'Gate' level of
+  `summary`, `error_budget`, and `error_generator_rates`, the saved
+  CSVs, and the plots, so code that indexes them with pyGSTi labels
+  must use the qcal labels instead. Gates that do not map to a single
+  layer of qcal gates (e.g. pyGSTi's Cliffords 'Gc0', ...) keep their
+  pyGSTi labels.
+
 ### Added
 
 - GST error bars. `GST` (and `SimultaneousGST`, `SingleQubitGST`,
@@ -138,7 +154,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - GST's quantum-instrument entries in `diamond_norm` and
-  `entanglement_infidelity` (e.g. `'Iz:0'` in `QuantumInstrumentGST`)
+  `entanglement_infidelity` (e.g. `'MCM(0)'` in `QuantumInstrumentGST`)
   now use pyGSTi's dedicated instrument metrics: half of
   `instrument_diamonddist` and `instrument_infidelity`. Previously they
   compared the sum of the instrument's members (its measurement-averaged

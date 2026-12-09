@@ -65,6 +65,7 @@ from qcal.characterization.tomography.gst import (
     _error_generator,
     _errorgen_projector,
     _errorgen_rates,
+    _gate_label,
     _gauge_optimize_to_estimate,
     _generator_infidelity,
     _refit_converged,
@@ -466,7 +467,7 @@ class TestGSTHessianErrorBars:
                 rptbl.HalfDiamondNorm(model, hessian_gst.target_model, gl),
                 view_95,
             ).errorbar
-            ours = hessian_gst.diamond_norm[mode][str(gl)]
+            ours = hessian_gst.diamond_norm[mode][_gate_label(gl, model)]
             assert ours.s == pytest.approx(eb_95 / norm.ppf(0.975), rel=1e-6)
 
     def test_plot_displays_summary_with_error_bars(
@@ -502,7 +503,7 @@ class TestGSTSummary:
         assert list(summary.index) == [
             (mode, gate)
             for mode in ('Target', *FIT_MODES)
-            for gate in ('[]', 'Gxpi2:0', 'Gypi2:0')
+            for gate in ('I(0)', 'X90(0)', 'Y90(0)')
         ]
 
     def test_values_match_the_metric_properties(self, hessian_gst):
@@ -526,8 +527,8 @@ class TestGSTSummary:
         summary = gst.summary
         assert summary.index.names == ['Qubits', 'Mode', 'Gate']
         assert len(summary) == 3 * len(no_error_bar_gst.summary)
-        assert summary.loc[(2, 'full TP', 'Gxpi2:0'), 'diamond_norm'] == (
-            no_error_bar_gst.diamond_norm['full TP']['Gxpi2:0']
+        assert summary.loc[(2, 'full TP', 'X90(0)'), 'diamond_norm'] == (
+            no_error_bar_gst.diamond_norm['full TP']['X90(0)']
         )
 
 
@@ -587,21 +588,21 @@ class TestGSTSavedSummary:
         # The csv has a value and an uncertainty column per metric.
         csv = pd.read_csv(save_path / 'summary.csv', index_col=[0, 1])
         for name in gst.summary.columns:
-            fit = gst.summary.loc[('full TP', 'Gxpi2:0'), name]
-            assert csv.loc[('full TP', 'Gxpi2:0'), name] == (
+            fit = gst.summary.loc[('full TP', 'X90(0)'), name]
+            assert csv.loc[('full TP', 'X90(0)'), name] == (
                 pytest.approx(fit.n)
             )
-            assert csv.loc[('full TP', 'Gxpi2:0'), f'{name} Uncertainty'] == (
+            assert csv.loc[('full TP', 'X90(0)'), f'{name} Uncertainty'] == (
                 pytest.approx(fit.s)
             )
             assert np.isnan(
-                csv.loc[('Target', 'Gxpi2:0'), f'{name} Uncertainty']
+                csv.loc[('Target', 'X90(0)'), f'{name} Uncertainty']
             )
 
         rates = pd.read_csv(
             save_path / 'error_generator_rates.csv', index_col=[0, 1, 2, 3],
         )
-        key = ('full TP', 'Gxpi2:0', 'S', 'X')
+        key = ('full TP', 'X90(0)', 'S', 'X')
         fit = gst.error_generator_rates.loc[key, 'Rate']
         assert rates.loc[key, 'Rate'] == pytest.approx(fit.n)
         assert rates.loc[key, 'Rate Uncertainty'] == pytest.approx(fit.s)
@@ -609,7 +610,7 @@ class TestGSTSavedSummary:
         budget = pd.read_csv(
             save_path / 'error_budget.csv', index_col=[0, 1, 2, 3],
         )
-        key = ('full TP', 'Gxpi2:0', 'S', 'Q0')
+        key = ('full TP', 'X90(0)', 'S', 'Q0')
         for name in ('generator_infidelity', 'total_error'):
             fit = gst.error_budget.loc[key, name]
             assert budget.loc[key, name] == pytest.approx(fit.n)
@@ -764,7 +765,7 @@ class TestGSTErrorGeneratorRates:
         assert list(rates.index) == [
             (mode, gate, typ, pauli)
             for mode in ('Target', *FIT_MODES)
-            for gate in ('[]', 'Gxpi2:0', 'Gypi2:0')
+            for gate in ('I(0)', 'X90(0)', 'Y90(0)')
             for typ, pauli in labels
         ]
 
@@ -779,7 +780,7 @@ class TestGSTErrorGeneratorRates:
         model = no_error_bar_gst.models[mode]
         target = no_error_bar_gst.target_model
         for gl in model.operations:
-            L = no_error_bar_gst.error_generator[mode][str(gl)]
+            L = no_error_bar_gst.error_generator[mode][_gate_label(gl, model)]
             np.testing.assert_allclose(
                 scipy.linalg.expm(L) @ target.operations[gl].to_dense(),
                 model.operations[gl].to_dense(), atol=1e-8,
@@ -789,7 +790,7 @@ class TestGSTErrorGeneratorRates:
         # The simulated noise is depolarizing, so the S rates carry the
         # error: their sum is close to the entanglement infidelity.
         rates = no_error_bar_gst.error_generator_rates['Rate']
-        for gate in ('Gxpi2:0', 'Gypi2:0'):
+        for gate in ('X90(0)', 'Y90(0)'):
             gate_rates = rates.loc[('CPTPLND', gate)]
             s = gate_rates.loc['S']
             h = gate_rates.loc['H']
@@ -1145,7 +1146,7 @@ class TestGSTErrorBudget:
         assert list(budget.index) == [
             (mode, gate, typ, 'Q0')
             for mode in ('Target', *FIT_MODES)
-            for gate in ('[]', 'Gxpi2:0', 'Gypi2:0')
+            for gate in ('I(0)', 'X90(0)', 'Y90(0)')
             for typ in ('H', 'S', 'C+A')
         ]
 
@@ -1162,7 +1163,7 @@ class TestGSTErrorBudget:
         # eps is the sum of the S rates; theta^2 is at least the sum of
         # the squared H rates (C and A can only add to it).
         rates = no_error_bar_gst.error_generator_rates['Rate']
-        for gate in ('Gxpi2:0', 'Gypi2:0'):
+        for gate in ('X90(0)', 'Y90(0)'):
             s = rates.loc[('CPTPLND', gate, 'S')].sum()
             h2 = (rates.loc[('CPTPLND', gate, 'H')]**2).sum()
             total = no_error_bar_gst.total_error['CPTPLND'][gate]
@@ -1175,7 +1176,7 @@ class TestGSTErrorBudget:
     def test_generator_infidelity_near_entanglement_infidelity(
         self, no_error_bar_gst
     ):
-        for gate in ('Gxpi2:0', 'Gypi2:0'):
+        for gate in ('X90(0)', 'Y90(0)'):
             assert no_error_bar_gst.generator_infidelity['CPTPLND'][
                 gate
             ] == pytest.approx(
@@ -1301,14 +1302,14 @@ class TestQuantumInstrumentGSTErrorBars:
             ('entanglement_infidelity', rptbl.Instrument_infidelity),
         ):
             expected = rptbl.evaluate(fn(model, target, instr), view)
-            ours = getattr(qi_gst, name)['full TP'][str(instr)]
+            ours = getattr(qi_gst, name)['full TP'][_gate_label(instr, model)]
             assert ours.n == pytest.approx(expected.value, rel=1e-8)
             assert ours.s == pytest.approx(expected.errorbar, rel=1e-6)
 
     def test_summary_has_only_instrument_metrics_for_instruments(
         self, qi_gst
     ):
-        row = qi_gst.summary.loc[('full TP', 'Iz:0')]
+        row = qi_gst.summary.loc[('full TP', 'MCM(0)')]
         for name, value in row.items():
             if name in ('diamond_norm', 'entanglement_infidelity'):
                 assert isinstance(value, UFloat)
@@ -1317,7 +1318,7 @@ class TestQuantumInstrumentGSTErrorBars:
 
     def test_instrument_member_ptms_have_error_bars(self, qi_gst):
         ptms = qi_gst.ptm['full TP']
-        for member in ('Iz:0.p0', 'Iz:0.p1'):
+        for member in ('MCM(0).p0', 'MCM(0).p1'):
             assert ptms[member].dtype == object
             assert np.all(unumpy.std_devs(ptms[member]) >= 0)
 

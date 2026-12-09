@@ -73,6 +73,7 @@ from qcal.post_processing.post_process import PostProcessor
 from qcal.qpu.qpu import QPU
 from qcal.results import Results
 from qcal.settings import Settings
+from qcal.transpilation.utils import GateMapper
 from qcal.utils import (
     flatten,
     get_package_directory,
@@ -567,7 +568,7 @@ def GST(
             amplitudes add in quadrature. So, for both columns, the rows
             of a gate add up to its ``generator_infidelity`` or
             ``total_error``, e.g. ``budget.loc[('CPTPLND',
-            'Gcphase:3:4')].sum()``. Values are ufloats for modes with
+            'CZ(3, 4)')].sum()``. Values are ufloats for modes with
             error bars.
 
             Returns:
@@ -612,7 +613,7 @@ def GST(
             """
             return {
                 mode: {
-                    str(gl): _error_generator(
+                    _gate_label(gl, model): _error_generator(
                         model.operations[gl].to_dense(),
                         self._target_model.operations[gl].to_dense()
                     )
@@ -648,7 +649,7 @@ def GST(
             comma-separated pair ('XI,YI'). The first character of a
             Pauli label acts on the first qubit of the gate set. The
             single 'Rate' column holds ufloats for modes with error bars,
-            e.g. ``rates.loc[('CPTPLND', 'Gcphase:0:1', 'H', 'ZZ'),
+            e.g. ``rates.loc[('CPTPLND', 'CZ(0, 1)', 'H', 'ZZ'),
             'Rate']``.
 
             Returns:
@@ -851,8 +852,8 @@ def GST(
 
             Rows are indexed by ('Mode', 'Gate') and columns are the gate
             metrics (e.g. 'diamond_norm') and 'unitarity', so that e.g.
-            ``summary.loc[('full TP', 'Gxpi2:0'), 'diamond_norm']`` is
-            ``diamond_norm['full TP']['Gxpi2:0']``. Values are ufloats for
+            ``summary.loc[('full TP', 'X90(0)'), 'diamond_norm']`` is
+            ``diamond_norm['full TP']['X90(0)']``. Values are ufloats for
             modes with error bars. Quantum instruments only have the
             instrument metrics ('diamond_norm' and
             'entanglement_infidelity'); their other entries are NaN.
@@ -1718,7 +1719,7 @@ def SimultaneousGST(
 
             The ``summary`` of each qubit label's GST, stacked with an
             extra outer 'Qubits' row level, e.g.
-            ``summary.loc[(0, 'full TP', 'Gxpi2:0'), 'diamond_norm']``.
+            ``summary.loc[(0, 'full TP', 'X90(0)'), 'diamond_norm']``.
 
             Returns:
                 pd.DataFrame: gate metrics for each qubit label, mode, and
@@ -2862,8 +2863,8 @@ def _metric_values(
         >>> noisy = target.depolarize(op_noise=0.01)
         >>> ei = _metric_values('entanglement_infidelity', noisy, target)
         >>> {gate: round(float(v), 6) for gate, v in ei.items()}
-        {'[]': 0.0075, 'Gxpi2:0': 0.0075, 'Gypi2:0': 0.0075}
-        >>> _metric_values('ptm', noisy, target)['Gxpi2:0'].shape
+        {'I(0)': 0.0075, 'X90(0)': 0.0075, 'Y90(0)': 0.0075}
+        >>> _metric_values('ptm', noisy, target)['X90(0)'].shape
         (4, 4)
         >>> f = _metric_values('state_prep_fidelity', noisy, target)
         >>> round(float(f), 6)
@@ -3154,7 +3155,9 @@ def _metric_label_functions(
         >>> from pygsti.modelpacks import smq1Q_XYI
         >>> target = smq1Q_XYI.target_model()
         >>> fns = _metric_label_functions('unitarity', target, target)
-        >>> dependency, fn = fns['Gxpi2:0']
+        >>> list(fns)
+        ['I(0)', 'X90(0)', 'Y90(0)']
+        >>> dependency, fn = fns['X90(0)']
         >>> dependency[0], str(dependency[1])
         ('gate', 'Gxpi2:0')
         >>> round(float(fn(target.depolarize(op_noise=0.1))), 6)
@@ -3207,13 +3210,13 @@ def _metric_label_functions(
                 target_op=target.operations[gl].to_dense(),
                 gl=gl
             )
-        functions[str(gl)] = (('gate', gl), fn)
+        functions[_gate_label(gl, model)] = (('gate', gl), fn)
 
     instruments = getattr(model, 'instruments', {})
     if name == 'ptm':
         for instr, effects in instruments.items():
             for p in effects:
-                functions[f'{instr}.{p}'] = (
+                functions[f'{_gate_label(instr, model)}.{p}'] = (
                     ('instrument', instr),
                     partial(_dense_instrument_member, instr=instr, p=p)
                 )
@@ -3221,7 +3224,7 @@ def _metric_label_functions(
         for instr in instruments:
             if instr not in getattr(target, 'instruments', {}):
                 continue
-            functions[str(instr)] = (
+            functions[_gate_label(instr, model)] = (
                 ('instrument', instr),
                 partial(
                     _instrument_metric,
@@ -3570,14 +3573,80 @@ def _error_budget_segments(
     return gates, segments
 
 
+def _gate_label(label: Any, model: ExplicitOpModel) -> str:
+    """qcal label of a pyGSTi gate or instrument label, e.g. 'X90(0)'.
+
+    The pyGSTi gate is mapped to qcal gates with the default
+    ``PyGSTiTranspiler`` gate mapper (pyGSTi's gate names, e.g. 'Gxpi2',
+    have a fixed meaning), and labeled with ``str`` of the qcal gate.
+    Parallel gates (e.g. 'Gxx', or the idle '[]' on several qubits) are
+    joined with spaces, in qubit order. Labels that do not map to a single
+    layer of gates (e.g. the Cliffords 'Gc0', ..., which map to several
+    layers), that have arguments, or that the mapper does not know keep
+    their pyGSTi label.
+
+    Example:
+        >>> from pygsti.baseobjs import Label
+        >>> from pygsti.modelpacks import smq2Q_XYCPHASE
+        >>> model = smq2Q_XYCPHASE.target_model(qubit_labels=(0, 1))
+        >>> [_gate_label(gl, model) for gl in model.operations]
+        ['X90(1)', 'Y90(1)', 'X90(0)', 'Y90(0)', 'CZ(0, 1)']
+        >>> _gate_label(Label(()), model)  # Idle layer
+        'I(0) I(1)'
+        >>> _gate_label(Label('Iz', 0), model)
+        'MCM(0)'
+        >>> _gate_label(Label('Gc3', 0), model)  # Several layers
+        'Gc3:0'
+
+    Args:
+        label (Any): pyGSTi label of a gate, layer, or instrument.
+        model (ExplicitOpModel): model, whose qubits the idle acts on.
+
+    Returns:
+        str: the qcal label.
+    """
+    if label.name == 'COMPOUND' and len(label.components) == 0:  # Idle
+        name = 'Empty'
+        qubits = model.state_space.sole_tensor_product_block_labels
+    else:
+        name, qubits = label.name, label.sslbls
+    if qubits is None or label.args:
+        return str(label)
+    qubits = tuple(int(str(q).replace('Q', '')) for q in qubits)
+    try:
+        if name == 'Empty':
+            gates = set().union(
+                *(_pygsti_gate_mapper().call(name, q) for q in qubits)
+            )
+        else:
+            gates = _pygsti_gate_mapper().call(name, qubits)
+    except Exception:  # Unknown to the mapper
+        return str(label)
+    if not isinstance(gates, set):  # Maps to several layers
+        return str(label)
+    return ' '.join(
+        str(gate) for gate in sorted(gates, key=lambda gate: gate.qubits)
+    )
+
+
+@cache
+def _pygsti_gate_mapper() -> GateMapper:
+    """Default map from pyGSTi gate names to qcal gates.
+
+    Returns:
+        GateMapper: ``PyGSTiTranspiler().gate_mapper``.
+    """
+    return PyGSTiTranspiler().gate_mapper
+
+
 def _hover_text(gate: str, name: str, value: float, err: float) -> str:
     """Hover text of one gate's value in the error budget plot.
 
     Example:
-        >>> _hover_text('Gxpi2:0', 'Total Error', 7.83112, 0.26201)
-        'Gxpi2:0<br>Total Error: 7.8311 ± 0.2620%'
-        >>> _hover_text('Gxpi2:0', 'Total Error', 7.83112, 0.0)
-        'Gxpi2:0<br>Total Error: 7.8311%'
+        >>> _hover_text('X90(0)', 'Total Error', 7.83112, 0.26201)
+        'X90(0)<br>Total Error: 7.8311 ± 0.2620%'
+        >>> _hover_text('X90(0)', 'Total Error', 7.83112, 0.0)
+        'X90(0)<br>Total Error: 7.8311%'
 
     Args:
         gate (str): gate label.
