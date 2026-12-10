@@ -3,7 +3,7 @@
 """
 import itertools
 import logging
-from typing import Callable, Dict, List, Sequence
+from typing import Dict, List, Sequence
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -48,7 +48,7 @@ def T1(
     n_elements: int = 50,
     mapto0:     bool = True,
     **kwargs
-) -> Callable:
+) -> QPU:
     """T1 coherence characterization.
 
     Basic example useage:
@@ -77,7 +77,7 @@ def T1(
             so that a |2> outcome is read as |0>. Defaults to True.
 
     Returns:
-        Callable: T1 class.
+        QPU: T1 instance.
     """
 
     class T1(qpu, Characterize):
@@ -331,7 +331,7 @@ def T2(
     n_elements: int = 50,
     mapto0:     bool = True,
     **kwargs
-) -> Callable:
+) -> QPU:
     """T2 coherence characterization.
 
     Basic example useage:
@@ -365,7 +365,7 @@ def T2(
             so that a |2> outcome is read as |0>. Defaults to True.
 
     Returns:
-        Callable: T2 class.
+        QPU: T2 instance.
     """
 
     class T2(qpu, Characterize):
@@ -665,7 +665,7 @@ def T2DD(
     n_pulses:   int | None = None,
     mapto0:     bool = True,
     **kwargs
-) -> Callable:
+) -> QPU:
     """T2 dynamical decoupling coherence characterization.
 
     Basic example useage:
@@ -701,7 +701,7 @@ def T2DD(
             so that a |2> outcome is read as |0>. Defaults to True.
 
     Returns:
-        Callable: T2DD class.
+        QPU: T2DD instance.
     """
 
     class T2DD(qpu, Characterize):
@@ -949,7 +949,7 @@ def ParityOscillations(
     qubits:     Sequence[int] | None = None,
     n_elements: int = 31,
     **kwargs
-) -> Callable:
+) -> QPU:
     """Parity oscillations coherence characterization.
 
     See: https://arxiv.org/abs/2112.14589
@@ -963,7 +963,7 @@ def ParityOscillations(
             Defaults to 31.
 
     Returns:
-        Callable: ParityOscillations class.
+        QPU: ParityOscillations instance.
     """
 
     class ParityOscillations(qpu, Characterize):

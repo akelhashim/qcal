@@ -2,7 +2,7 @@
 
 """
 import logging
-from typing import Callable, Dict, List
+from typing import Dict, List
 
 import numpy as np
 import pandas as pd
@@ -29,7 +29,7 @@ def ParamSweep(
     minimize:    List[str] = None,
     xlabel:      str = 'Value Sweep',
     **kwargs
-) -> Callable:
+) -> QPU:
     """Parameter sweep calibration.
 
     This calibration finds the param value for which the leakage on
@@ -76,7 +76,7 @@ def ParamSweep(
         xlabel (str, optional): x-axis label. Defaults to 'Value Sweep'.
 
     Returns:
-        Callable: ParamSweep calibration class.
+        QPU: ParamSweep calibration instance.
     """
 
     class ParamSweep(qpu, Calibration):

@@ -5,7 +5,7 @@ import inspect
 import logging
 import os
 from concurrent.futures import ThreadPoolExecutor
-from typing import Callable, Dict, List, Tuple
+from typing import Dict, List, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -45,7 +45,7 @@ def ReadoutCalibration(
     classifier: ClassificationManager = None,
     n_levels:   int = 2,
     **kwargs
-) -> Callable:
+) -> QPU:
     """Readout calibration
 
     Basic example useage for initial calibration:
@@ -73,7 +73,7 @@ def ReadoutCalibration(
             Defaults to 2.
 
     Returns:
-        Callable: ReadoutCalibration class.
+        QPU: ReadoutCalibration instance.
     """
 
     class ReadoutCalibration(qpu, Calibration):
@@ -477,7 +477,7 @@ def Fidelity(
     gate:        str = 'X90',
     n_levels:    int = 2,
     **kwargs
-) -> Callable:
+) -> QPU:
     """Fidelity calibration.
 
     Basic example useage:
@@ -513,7 +513,7 @@ def Fidelity(
             Defaults to 2.
 
     Returns:
-        Callable: Fidelity class.
+        QPU: Fidelity instance.
     """
 
     class Fidelity(qpu, Calibration):
@@ -706,7 +706,7 @@ def Separation(
     model:       str = 'gmm',
     n_levels:    int = 2,
     **kwargs
-) -> Callable:
+) -> QPU:
     """Separation calibration.
 
     Basic example useage:
@@ -747,7 +747,7 @@ def Separation(
             Defaults to 2.
 
     Returns:
-        Callable: Separation class.
+        QPU: Separation instance.
     """
 
     class Separation(qpu, Calibration):

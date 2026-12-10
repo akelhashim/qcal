@@ -8,7 +8,7 @@ Relevant pyRPE code: https://gitlab.com/quapack/pyrpe
 """
 import logging
 from collections.abc import Iterable
-from typing import Callable, Dict, List, Sequence, Tuple
+from typing import Dict, List, Sequence, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -150,7 +150,7 @@ def RPE(
     gate_layer:     GateLayer = None,
     loss_angle:     str | List[str] | None = None,
     **kwargs
-) -> Callable:
+) -> QPU:
     """Robust Phase Estimation.
 
     This is the parent class for all RPE experiments. For gate-specific RPE,
@@ -174,7 +174,7 @@ def RPE(
             for the X90 gate, the possible options are `'X'` or `'Z'`.
 
     Returns:
-        Callable: RPE class instance.
+        QPU: RPE instance.
     """
     if gate not in ['I', 'X90', 'CZ', 'ZZ']:
         raise ValueError(
@@ -809,7 +809,7 @@ def IdleRPE(
     gate_layer:     GateLayer = None,
     loss_angle:     str | List[str] | None = None,
     **kwargs
-) -> Callable:
+) -> QPU:
     """Robust Phase Estimation for the Idle (I) gate.
 
     Args:
@@ -827,7 +827,7 @@ def IdleRPE(
             RPE. Defaults to None. If None, all angles are used.
 
     Returns:
-        Callable: IdleRPE class instance.
+        QPU: IdleRPE instance.
     """
     rpe = type(RPE(
         qpu=qpu,
@@ -881,7 +881,7 @@ def X90RPE(
     gate_layer:     GateLayer = None,
     loss_angle:     str | List[str] | None = None,
     **kwargs
-) -> Callable:
+) -> QPU:
     """Robust Phase Estimation for the X90 gate.
 
     Args:
@@ -900,7 +900,7 @@ def X90RPE(
             options are `'X'` or `'Z'`.
 
     Returns:
-        Callable: X90RPE class instance.
+        QPU: X90RPE instance.
     """
     rpe = type(RPE(
         qpu=qpu,
@@ -954,7 +954,7 @@ def CZRPE(
     gate_layer:     GateLayer = None,
     loss_angle:     str | List[str] | None = None,
     **kwargs
-) -> Callable:
+) -> QPU:
     """Robust Phase Estimation for the CZ gate.
 
     Args:
@@ -972,7 +972,7 @@ def CZRPE(
             RPE. Defaults to None. If None, all angles are used.
 
     Returns:
-        Callable: CZRPE class instance.
+        QPU: CZRPE instance.
     """
     rpe = type(RPE(
         qpu=qpu,
@@ -1026,7 +1026,7 @@ def ZZRPE(
     gate_layer:     GateLayer = None,
     loss_angle:     str | List[str] | None = None,
     **kwargs
-) -> Callable:
+) -> QPU:
     """Robust Phase Estimation for the ZZ gate.
 
     Args:
@@ -1044,7 +1044,7 @@ def ZZRPE(
             RPE. Defaults to None. If None, all angles are used.
 
     Returns:
-        Callable: ZZRPE class instance.
+        QPU: ZZRPE instance.
     """
     rpe = type(RPE(
         qpu=qpu,

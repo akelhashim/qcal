@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterable
-from typing import Callable
 
 import matplotlib.pyplot as plt
 from IPython.display import clear_output
@@ -37,7 +36,7 @@ def KNR(
     compiled_pauli:       bool = True,
     include_rcal:         bool = False,
     **kwargs
-) -> Callable:
+) -> QPU:
     """K-body Noise Reconstruction.
 
     This is a True-Q protocol and requires a valid True-Q license.
@@ -73,7 +72,7 @@ def KNR(
             automatically.
 
     Returns:
-        Callable: KNR class instance.
+        QPU: KNR instance.
     """
 
     class KNR(qpu):

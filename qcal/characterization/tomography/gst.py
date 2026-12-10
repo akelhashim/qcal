@@ -257,7 +257,7 @@ def GST(
     error_bar_method: ErrorBarMethod | str | None = None,
     n_bootstrap:      int = 30,
     **kwargs
-) -> Callable:
+) -> QPU:
     """Gate Set Tomography.
 
     Error bars on the estimated PTMs, gate metrics, error generator rates,
@@ -317,7 +317,7 @@ def GST(
             used by the bootstrap methods. Defaults to 30.
 
     Returns:
-        Callable: GST class instance.
+        QPU: GST instance.
     """
 
     class GST(qpu):
@@ -1422,7 +1422,7 @@ def SimultaneousGST(
     error_bar_method: ErrorBarMethod | str | None = None,
     n_bootstrap:      int = 30,
     **kwargs
-) -> Callable:
+) -> QPU:
     """Simultaneous Gate Set Tomography.
 
     This protocol requires a valid pyGSTi installation.
@@ -1470,7 +1470,7 @@ def SimultaneousGST(
             used by the bootstrap methods. Defaults to 30.
 
     Returns:
-        Callable: SimultaneousGST class instance.
+        QPU: SimultaneousGST instance.
     """
 
     class SimultaneousGST(qpu):
@@ -1896,7 +1896,7 @@ def SingleQubitGST(
     ),
     fpr:            bool = False,
     **kwargs
-) -> Callable:
+) -> QPU:
     """Single-Qubit Gate Set Tomography.
 
     This protocol requires a valid pyGSTi installation.
@@ -1938,7 +1938,7 @@ def SingleQubitGST(
             (FPR). Defaults to False.
 
     Returns:
-        Callable: SingleQubitGST class instance.
+        QPU: SingleQubitGST instance.
     """
     if len(qubits) <= 2:
         gst = type(GST(
@@ -2274,7 +2274,7 @@ def TwoQubitGST(
     ),
     fpr:            bool = False,
     **kwargs
-) -> Callable:
+) -> QPU:
     """Two-Qubit Gate Set Tomography.
 
     This protocol requires a valid pyGSTi installation.
@@ -2320,7 +2320,7 @@ def TwoQubitGST(
             (FPR). Defaults to False.
 
     Returns:
-        Callable: TwoQubitGST class instance.
+        QPU: TwoQubitGST instance.
     """
     if len(qubit_labels) == 1:
         gst = type(GST(
@@ -2559,7 +2559,7 @@ def QuantumInstrumentGST(
     circuit_depths: Sequence[int] = (1,),
     modes:          Sequence[GSTMode | str] = ('Target', 'full TP'),
     **kwargs
-) -> Callable:
+) -> QPU:
     """Quantum Instrument Gate Set Tomography.
 
     This protocol requires a valid pyGSTi installation.
@@ -2593,6 +2593,9 @@ def QuantumInstrumentGST(
             (see ``GST``). Defaults to
             ``('Target', 'full TP')``. Only 'Target' and 'full TP'
             are currently supported for Quantum Instrument GST.
+
+    Returns:
+        QPU: QuantumInstrumentGST instance.
     """
     if len(qubits) == 1:
         gst = type(GST(

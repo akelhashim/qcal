@@ -7,7 +7,6 @@ Relevant papers:
 import logging
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
-from typing import Callable
 
 import numpy as np
 import pandas as pd
@@ -55,7 +54,7 @@ def MCB(
     qubit_subsets_per_width: dict[int, Sequence[int]] | None = None,
     pspec:                   QubitProcessorSpec | None = None,
     **kwargs
-) -> Callable:
+) -> QPU:
     """Mirror Circuit Benchmarking.
 
     This is a pyGSTi protocol.
@@ -94,7 +93,7 @@ def MCB(
             generated from the config.
 
     Returns:
-        Callable: MCB class instance.
+        QPU: MCB instance.
     """
 
     class MCB(qpu):

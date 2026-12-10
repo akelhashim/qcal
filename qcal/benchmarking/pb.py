@@ -4,7 +4,7 @@ For XRB, see:
 https://trueq.quantumbenchmark.com/guides/error_diagnostics/xrb.html
 """
 import logging
-from typing import Any, Callable, List, Tuple
+from typing import Any, List, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -29,7 +29,7 @@ def XRB(qpu:             QPU,
         include_rcal:    bool = False,
         include_srb:     bool = True,
         **kwargs
-    ) -> Callable:
+    ) -> QPU:
     """eXtended Randomized Benchmarking.
 
     This is a True-Q protocol and requires a valid True-Q license.
@@ -61,7 +61,7 @@ def XRB(qpu:             QPU,
             coherent and stochastic errors in the gate set.
 
     Returns:
-        Callable: XRB class instance.
+        QPU: XRB instance.
     """
 
     class XRB(qpu):

@@ -14,7 +14,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable, Dict, List, Tuple
+from typing import Any, Dict, List, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -63,7 +63,7 @@ def CRB(
     citerations:    int = 5,
     seed:           int | None = None,
     **kwargs
-) -> Callable:
+) -> QPU:
     """Clifford Randomized Benchmarking.
 
     This is a pyGSTi protocol and requires pyGSTi to be installed.
@@ -108,7 +108,7 @@ def CRB(
             generation. Defaults to None.
 
     Returns:
-        Callable: CRB class instance.
+        QPU: CRB instance.
     """
 
     class CRB(qpu):
@@ -845,7 +845,7 @@ def SRB(
     compiled_pauli: bool = True,
     include_rcal:   bool = False,
     **kwargs
-) -> Callable:
+) -> QPU:
     """Streamlined Randomized Benchmarking.
 
     This is a True-Q protocol and requires a valid True-Q license.
@@ -873,7 +873,7 @@ def SRB(
             automatically.
 
     Returns:
-        Callable: SRB class instance.
+        QPU: SRB instance.
     """
 
     class SRB(qpu):

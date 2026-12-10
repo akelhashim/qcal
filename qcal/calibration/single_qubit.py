@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Callable, Dict, List, Tuple
+from typing import Dict, List, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -48,7 +48,7 @@ def Amplitude(
     relative_amp: bool = False,
     params:       Dict | None = None,
     **kwargs
-) -> Callable:
+) -> QPU:
     """Amplitude calibration for single-qubit gates.
 
     Basic example useage for initial calibration:
@@ -84,7 +84,7 @@ def Amplitude(
             times the amplitudes argument.
 
     Returns:
-        Callable: Amplitude calibration class.
+        QPU: Amplitude calibration instance.
     """
 
     class Amplitude(qpu, Calibration):
@@ -370,7 +370,7 @@ def Frequency(
     n_elements: int = 30,
     params:     Dict | None = None,
     **kwargs
-) -> Callable:
+) -> QPU:
     """Frequency calibration for single qubits.
 
     Basic example useage:
@@ -397,7 +397,7 @@ def Frequency(
             Defaults to 30.
 
     Returns:
-        Callable: Frequency calibration class.
+        QPU: Frequency calibration instance.
     """
 
     class Frequency(qpu, Calibration):
@@ -740,7 +740,7 @@ def Phase(
     relative_phase: bool = False,
     params:         Dict | None = None,
     **kwargs
-) -> Callable:
+) -> QPU:
     """Phase calibration for single-qubit gates.
 
     This calibration corrects for phases errors that occur due to stark shifts
@@ -776,7 +776,7 @@ def Phase(
             parameter to sweep over.
 
     Returns:
-        Callable: Phases calibration class.
+        QPU: Phases calibration instance.
     """
 
     class Phase(qpu, Calibration):

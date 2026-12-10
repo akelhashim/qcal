@@ -3,7 +3,7 @@
 """
 import logging
 from collections.abc import Iterable
-from typing import Callable, Dict
+from typing import Dict
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -40,7 +40,7 @@ def Punchout(
     freqs:  NDArray | Dict[int, NDArray],
     params: Dict | None = None,
     **kwargs
-) -> Callable:
+) -> QPU:
     """Resonator Punchout.
 
     Args:
@@ -55,7 +55,7 @@ def Punchout(
             parameter in the config. Defaults to None.
 
     Returns:
-        Callable: Punchout
+        QPU: Punchout instance.
     """
 
     class Punchout(qpu, Characterize):
@@ -401,7 +401,7 @@ def Resonator(
     freqs:  NDArray | Dict[int, NDArray],
     params: Dict | None = None,
     **kwargs
-) -> Callable:
+) -> QPU:
     """Resonator Spectroscopy.
 
     Args:
@@ -414,7 +414,7 @@ def Resonator(
             parameter in the config. Defaults to None.
 
     Returns:
-        Callable: Resonator
+        QPU: Resonator instance.
     """
 
     class Resonator(qpu, Characterize):

@@ -3,7 +3,7 @@
 """
 import itertools
 import logging
-from typing import Callable, Dict, List, Tuple
+from typing import Dict, List, Tuple
 
 import matplotlib.colors as colors
 import matplotlib.pyplot as plt
@@ -31,7 +31,7 @@ def TruthTable(
     qubits:          List | Tuple | None = None,
     ideal_unitary:   NDArray | None = None,
     **kwargs
-) -> Callable:
+) -> QPU:
     """Truth Table tomography.
 
     Args:
@@ -43,7 +43,7 @@ def TruthTable(
             If not None, it will be used to compute the truth table fidelity.
 
     Returns:
-        Callable: TruthTable class.
+        QPU: TruthTable instance.
     """
 
     class TruthTable(qpu, Characterize):

@@ -3,7 +3,7 @@
 """
 import logging
 from collections.abc import Iterable
-from typing import Callable, Dict
+from typing import Dict
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -35,7 +35,7 @@ def TwoTone(
     n_gates: int = 10,
     params:  Dict | None = None,
     **kwargs
-) -> Callable:
+) -> QPU:
     """Two-Tone Spectroscopy.
 
     Args:
@@ -50,7 +50,7 @@ def TwoTone(
             parameter in the config. Defaults to None.
 
     Returns:
-        Callable: TwoTone
+        QPU: TwoTone instance.
     """
 
     class TwoTone(qpu, Characterize):

@@ -3,7 +3,7 @@
 """
 import logging
 from collections.abc import Iterable
-from typing import Callable, Dict
+from typing import Dict
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -34,7 +34,7 @@ def Sweep2D(
     xlabel:   str = '',
     ylabel:   str = '',
     **kwargs
-) -> Callable:
+) -> QPU:
     """2D sweep for qubit spectroscopy.
 
     Args:
@@ -51,7 +51,7 @@ def Sweep2D(
             the normal spectroscopy circuit. Defaults to None.
 
     Returns:
-        Callable: Sweep2D
+        QPU: Sweep2D instance.
     """
 
     class Sweep2D(qpu, Characterize):

@@ -2,7 +2,7 @@
 
 """
 import logging
-from typing import Any, Callable, Dict, Iterable
+from typing import Any, Dict, Iterable
 
 from IPython.display import clear_output
 
@@ -22,7 +22,7 @@ def XEB(
     circuit_depths:    Iterable[int],
     n_circuits:        int = 30,
     **kwargs
-) -> Callable:
+) -> QPU:
     """Cross-Entropy Benchmarking
 
     This is a SupermarQ protocol. See:
@@ -42,7 +42,7 @@ def XEB(
             depth. Defaults to 30.
 
     Returns:
-        Callable: XEB class instance.
+        QPU: XEB instance.
     """
 
     class XEB(qpu):

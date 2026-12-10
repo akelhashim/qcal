@@ -3,7 +3,7 @@
 """
 import logging
 from collections.abc import Iterable
-from typing import Callable, Dict
+from typing import Dict
 
 import numpy as np
 import pandas as pd
@@ -27,7 +27,7 @@ def Leakage(
     param_sweep: Dict,
     maximize:    bool = False,
     **kwargs
-) -> Callable:
+) -> QPU:
     """Leakage calibration.
 
     This calibration finds the param value for which the leakage on
@@ -64,7 +64,7 @@ def Leakage(
             can better tune other parameters to cancel leakage.
 
     Returns:
-        Callable: Leakage calibration class.
+        QPU: Leakage calibration instance.
     """
 
     class Leakage(qpu, Calibration):

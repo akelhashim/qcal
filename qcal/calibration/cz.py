@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Callable, Dict, Sequence, Tuple
+from typing import Dict, Sequence, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -203,7 +203,7 @@ def AmpFreqSweep(
     n_gates:     int = 1,
     params:      Dict | None = None,
     **kwargs
-) -> Callable:
+) -> QPU:
     """Amplitude & Frequency sweep for CZ gate.
 
     This sweep searches a 2D lanscape to find the where the conditionality is
@@ -243,7 +243,7 @@ def AmpFreqSweep(
             parameter to sweep over.
 
     Returns:
-        Callable: AmpFreqSweep class.
+        QPU: AmpFreqSweep instance.
     """
 
     class AmpFreqSweep(qpu, Calibration):
@@ -553,7 +553,7 @@ def Amplitude(
     relative_amp: bool = False,
     params:       Dict | None = None,
     **kwargs
-) -> Callable:
+) -> QPU:
     """Amplitude calibration for CZ gate.
 
     This calibration finds the amplitude for both drive lines where the
@@ -591,7 +591,7 @@ def Amplitude(
             parameter to sweep over.
 
     Returns:
-        Callable: Amplitude calibration class.
+        QPU: Amplitude calibration instance.
     """
 
     class Amplitude(qpu, Calibration):
@@ -909,7 +909,7 @@ def Frequency(
     relative_freq: bool = False,
     params:        Dict | None = None,
     **kwargs
-) -> Callable:
+) -> QPU:
     """Frequency calibration for CZ gate.
 
     This calibration finds the frequency where the conditionality is a maximum.
@@ -945,7 +945,7 @@ def Frequency(
             parameter to sweep over.
 
     Returns:
-        Callable: Frequency calibration class.
+        QPU: Frequency calibration instance.
     """
 
     class Frequency(qpu, Calibration):
@@ -1231,7 +1231,7 @@ def RelativeAmp(
     amplitudes:  ArrayLike | Dict[Tuple[int, int], ArrayLike],
     params:      Dict | None = None,
     **kwargs
-) -> Callable:
+) -> QPU:
     """Relative amplitude calibration for CZ gate.
 
     This calibration finds a relative amplitude between the drive lines where
@@ -1264,7 +1264,7 @@ def RelativeAmp(
             parameter to sweep over.
 
     Returns:
-        Callable: RelativeAmp calibration class.
+        QPU: RelativeAmp calibration instance.
     """
 
     class RelativeAmp(qpu, Calibration):
@@ -1487,7 +1487,7 @@ def RelativePhase(
     phases:      ArrayLike | Dict[Tuple[int, int], ArrayLike],
     params:      Dict | None = None,
     **kwargs
-) -> Callable:
+) -> QPU:
     """Relative phase calibration for CZ gate.
 
     This calibration finds a relative phase between the drive lines where the
@@ -1518,7 +1518,7 @@ def RelativePhase(
             parameter to sweep over.
 
     Returns:
-        Callable: RelativePhase calibration calss.
+        QPU: RelativePhase calibration instance.
     """
 
     class RelativePhase(qpu, Calibration):
@@ -1727,7 +1727,7 @@ def LocalPhases(
     phases:      NDArray | Dict | None = None,
     params:      Dict | None = None,
     **kwargs
-) -> Callable:
+) -> QPU:
     """Local phase calibration for CZ gate.
 
     This calibration finds the local phases to calibrate the IZ and ZI terms in
@@ -1757,7 +1757,7 @@ def LocalPhases(
             parameter to sweep over.
 
     Returns:
-        Callable: LocalPhases calibration calss.
+        QPU: LocalPhases calibration instance.
     """
 
     class LocalPhases(qpu, Calibration):
@@ -2253,7 +2253,7 @@ def SpectatorPhase(
     phases:             NDArray | Dict | None = None,
     params:             Dict | None = None,
     **kwargs
-) -> Callable:
+) -> QPU:
     """Spectator phase calibration for CZ gate.
 
     This calibration finds a the local phase on a spectator qubit that minimizes
@@ -2288,7 +2288,7 @@ def SpectatorPhase(
             parameter to sweep over.
 
     Returns:
-        Callable: SpectatorPhase calibration class.
+        QPU: SpectatorPhase calibration instance.
     """
 
     class SpectatorPhase(qpu, Calibration):

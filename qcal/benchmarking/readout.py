@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
-from typing import Callable
 
 import pandas as pd
 from IPython.display import clear_output, display
@@ -25,7 +24,7 @@ def ReadoutFidelity(
     qubits: Sequence[int],
     gate:   str = 'X90',
     **kwargs
-) -> Callable:
+) -> QPU:
     """Function which passes a custom QPU to the ReadoutFidelity class.
 
     Basic example useage:
@@ -43,7 +42,7 @@ def ReadoutFidelity(
             to 'X90'.
 
     Returns:
-        Callable: ReadoutFidelity class.
+        QPU: ReadoutFidelity instance.
     """
 
 

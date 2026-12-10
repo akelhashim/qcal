@@ -14,7 +14,6 @@ import itertools
 import logging
 from collections.abc import Iterable, Sequence
 from functools import lru_cache
-from typing import Callable
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -130,7 +129,7 @@ def CB(
     analyze_subsystems: bool | Sequence[int | Sequence[int]] = False,
     readout_correction: bool = False,
     **kwargs,
-) -> Callable:
+) -> QPU:
     """Cycle Benchmarking (CB) without mirror inversion.
 
     Estimates per-Pauli decay rates for a target cycle or circuit by twirling
@@ -272,7 +271,7 @@ def CB(
             unchanged.
 
     Returns:
-        Callable: CB class instance.
+        QPU: CB instance.
     """
 
     return _cb_class(qpu)(
@@ -305,7 +304,7 @@ def CB1(
     include_ref_cycle:    bool = False,
     include_rcal:         bool = False,
     **kwargs,
-) -> Callable:
+) -> QPU:
     """Cycle Benchmarking.
 
     This is a True-Q protocol and requires a valid True-Q license.
@@ -356,7 +355,7 @@ def CB1(
             automatically.
 
     Returns:
-        Callable: CB class instance.
+        QPU: CB instance.
     """
 
     class CB(qpu):
@@ -599,7 +598,7 @@ def SC(
     compiled_pauli:       bool = True,
     include_rcal:         bool = False,
     **kwargs,
-) -> Callable:
+) -> QPU:
     """Stochastic Calibration.
 
     SC is nearly identical to CB. The only difference is that in SC measurement
@@ -646,7 +645,7 @@ def SC(
             automatically.
 
     Returns:
-        Callable: SC class instance.
+        QPU: SC instance.
     """
 
     class SC(qpu):

@@ -6,7 +6,6 @@ from __future__ import annotations
 import inspect
 import logging
 from collections.abc import Sequence
-from typing import Callable
 
 import numpy as np
 from IPython.display import clear_output
@@ -31,7 +30,7 @@ def RandomizedReadout(
     config: Config,
     qubits: Sequence[int],
     **kwargs
-) -> Callable:
+) -> QPU:
     """Characterize the probability of bit-flips under randomized readout.
 
     This method requires that the `qpu` object accepts `randomized_readout` as
@@ -49,7 +48,7 @@ def RandomizedReadout(
         qubits (Sequence[int]): qubits to measure.
 
     Returns:
-        Callable: RandomizedReadout class.
+        QPU: RandomizedReadout instance.
     """
 
 

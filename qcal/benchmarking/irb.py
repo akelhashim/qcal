@@ -4,7 +4,7 @@ For IRB, see:
 https://trueq.quantumbenchmark.com/guides/error_diagnostics/irb.html
 """
 import logging
-from typing import Any, Callable, Dict, List, Tuple
+from typing import Any, Dict, List, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -32,7 +32,7 @@ def IRB(qpu:                  QPU,
         include_rcal:         bool = False,
         include_srb:          bool = True,
         **kwargs
-    ) -> Callable:
+    ) -> QPU:
     """Interleaved Randomized Benchmarking.
 
     This is a True-Q protocol and requires a valid True-Q license.
@@ -68,7 +68,7 @@ def IRB(qpu:                  QPU,
             can be used to estimate interleaved gate error.
 
     Returns:
-        Callable: IRB class instance.
+        QPU: IRB instance.
     """
 
     class IRB(qpu):

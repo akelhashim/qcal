@@ -301,7 +301,7 @@ def JAZZ(
     mq_gate_params:    Dict[Tuple[int, int], str] | str | None = None,
     params:            Dict[Tuple[int, int], str] | str | None = None,
     **kwargs
-) -> Callable:
+) -> QPU:
     """Joint Amplification of ZZ (JAZZ).
 
     This characterization measures the ZZ rotation angle/phase between qubits.
@@ -350,7 +350,7 @@ def JAZZ(
             'two_qubit/{qp}/ZZ{conditional_phase}'.
 
     Returns:
-        Callable: JAZZ characterization class.
+        QPU: JAZZ characterization instance.
     """
 
     class JAZZ(qpu, Characterize):
