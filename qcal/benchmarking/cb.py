@@ -47,6 +47,7 @@ from qcal.fitting.fit import FitExponential
 from qcal.gates.single_qubit import Meas, basis_rotation, prep_rotation
 from qcal.math.utils import round_to_order_error
 from qcal.plotting.graphs import draw_qpu_heatmap
+from qcal.plotting.utils import set_category_xticks
 from qcal.qpu.qpu import QPU
 from qcal.results import PerShotResults, Results
 from qcal.settings import Settings
@@ -3294,9 +3295,6 @@ def _cb_class(qpu: type[QPU]) -> type[QPU]:
             """Plot one subsystem's raw decays and Pauli infidelities
             for one experiment (see `plot`).
             """
-            colors = qualitative.Plotly
-            all_depths = np.array(self._circuit_depths, dtype=float)
-
             positions_s = self._subsystem_positions[s]
             if len(positions_s) == len(self._qubits):
                 # The full register: plot the originally sampled set
@@ -3324,171 +3322,13 @@ def _cb_class(qpu: type[QPU]) -> type[QPU]:
                 if experiment == 'interleaved'
                 else f'_{experiment}_{gate_n}_{qubit_suffix}'
             )
-            paulis = sorted(pauli_decays.keys())
 
             # ---- Plot 1: raw decays --------------------------
-            if paulis:
-                # Gather each Pauli's data once; both backends use it.
-                decays = []
-                for k, pauli in enumerate(paulis):
-                    nominal = unumpy.nominal_values(
-                        pauli_decays[pauli]
-                    )
-                    all_errs = unumpy.std_devs(pauli_decays[pauli])
-                    valid = ~np.isnan(nominal)
-                    depths = all_depths[valid]
-
-                    fit = fits.get(pauli)
-                    f_p = pauli_fidelities.get(pauli)
-                    has_fit = bool(
-                        fit is not None and fit.fit_success
-                        and depths.size
-                    )
-                    xfit = yfit = None
-                    if has_fit:
-                        xfit = np.linspace(
-                            0, 1.1 * depths.max(), 200
-                        )
-                        yfit = fit.predict(xfit)
-                    decays.append({
-                        'pauli': pauli,
-                        'color': colors[k % len(colors)],
-                        'depths': depths,
-                        'evs': nominal[valid],
-                        'errs': all_errs[valid],
-                        'has_fit': has_fit,
-                        'xfit': xfit,
-                        'yfit': yfit,
-                        'label': _decay_label(pauli, has_fit, f_p),
-                        # Matplotlib legends sit beside a fixed-size
-                        # figure, so long Pauli strings are abbreviated.
-                        'mpl_label': _decay_label(
-                            _abbreviate_pauli(pauli), has_fit, f_p
-                        ),
-                    })
-
-                pfig = go.Figure()
-                for d in decays:
-                    pfig.add_trace(
-                        go.Scatter(
-                            x=d['depths'], y=d['evs'], mode='markers',
-                            marker={'size': 8, 'color': d['color']},
-                            error_y={
-                                'type': 'data', 'array': d['errs'],
-                                'visible': True,
-                            },
-                            name=d['label'], legendgroup=d['pauli'],
-                            showlegend=not d['has_fit'],
-                        ),
-                    )
-                    if d['has_fit']:
-                        pfig.add_trace(
-                            go.Scatter(
-                                x=d['xfit'], y=d['yfit'], mode='lines',
-                                line={'color': d['color'], 'width': 2},
-                                name=d['label'], legendgroup=d['pauli'],
-                                showlegend=True,
-                            ),
-                        )
-
-                pfig.update_xaxes(
-                    title_text='Cycle Depth',
-                    showgrid=True,
-                    title_font={'size': 20},
-                )
-                pfig.update_yaxes(
-                    title_text='Expectation Value',
-                    showgrid=True,
-                    title_font={'size': 20},
-                )
-                pfig.update_layout(
-                    height=500,
-                    width=750,
-                    template='plotly_white',
-                    paper_bgcolor='white',
-                    plot_bgcolor='#fbfbfd',
-                    title_text=f'{title_prefix} Pauli Decays',
-                    margin={'t': 50},
-                    legend={
-                        'font': {'size': 12},
-                        'tracegroupgap': 5
-                    },
-                )
-                pfig.update_xaxes(
-                    showline=True, mirror=True, linecolor='#c7c7c7',
-                    linewidth=1, gridcolor='#e5e7eb', zeroline=False,
-                    ticks='outside', tickfont={'size': 15},
-                )
-                pfig.update_yaxes(
-                    showline=True, mirror=True, linecolor='#c7c7c7',
-                    linewidth=1, gridcolor='#e5e7eb', zeroline=False,
-                    ticks='outside', tickfont={'size': 15},
-                )
-                save_properties = {
-                    'toImageButtonOptions': {
-                        'format': 'png', # one of png, svg, jpeg, webp
-                        'filename': 'cb_decays',
-                        'height': 500,
-                        'width': 750,
-                        'scale': 10
-                    }
-                }
-                pfig.show(config=save_properties)
-
-                if Settings.save_data:
-                    mfig, ax = plt.subplots(
-                        figsize=(8, 5), layout='constrained'
-                    )
-                    for d in decays:
-                        ax.errorbar(
-                            d['depths'], d['evs'], yerr=d['errs'],
-                            fmt='o', color=d['color'], markersize=6,
-                            capsize=3,
-                            label=(
-                                None if d['has_fit'] else d['mpl_label']
-                            ),
-                        )
-                        if d['has_fit']:
-                            ax.plot(
-                                d['xfit'], d['yfit'], '-',
-                                color=d['color'], label=d['mpl_label'],
-                            )
-                    ax.set_xlabel('Cycle Depth', fontsize=15)
-                    ax.set_ylabel('Expectation Value', fontsize=15)
-                    ax.tick_params(axis='both', labelsize=12)
-                    ax.grid(True)
-                    # Each legend row takes ~1.5x the font size (text +
-                    # labelspacing); keep the legend within ~80% of the
-                    # figure height, leaving one row for the ellipsis.
-                    legend_fontsize = 10
-                    fig_height_pt = mfig.get_figheight() * 72
-                    max_rows = int(
-                        0.8 * fig_height_pt / (1.5 * legend_fontsize)
-                    )
-                    handles, labels = _truncate_legend(
-                        *ax.get_legend_handles_labels(),
-                        max_entries=max_rows - 1,
-                    )
-                    ax.legend(
-                        handles, labels, fontsize=legend_fontsize,
-                        loc='upper left', bbox_to_anchor=(1.02, 1),
-                        borderaxespad=0,
-                    )
-                    mfig.suptitle(f'{title_prefix} Pauli Decays')
-                    mfig.savefig(
-                        self._data_manager._save_path
-                        + f'CB_decays{file_suffix}.png',
-                        dpi=300,
-                    )
-                    mfig.savefig(
-                        self._data_manager._save_path
-                        + f'CB_decays{file_suffix}.pdf'
-                    )
-                    mfig.savefig(
-                        self._data_manager._save_path
-                        + f'CB_decays{file_suffix}.svg'
-                    )
-                    plt.close(mfig)
+            self._plot_decays(
+                {p: p for p in sorted(pauli_decays)}, pauli_decays, fits,
+                pauli_fidelities, f'{title_prefix} Pauli Decays',
+                f'CB_decays{file_suffix}',
+            )
 
             # ---- Plot 2: Pauli infidelities ------------------
             if pauli_fidelities and not (
@@ -3593,9 +3433,9 @@ def _cb_class(qpu: type[QPU]) -> type[QPU]:
                             'boxstyle': 'round,pad=0.3',
                         },
                     )
-                    plt.xticks(
-                        x, [_abbreviate_pauli(p) for p in pauli_labels],
-                        rotation=45, ha='right',
+                    set_category_xticks(
+                        plt.gca(),
+                        [_abbreviate_pauli(p) for p in pauli_labels],
                     )
                     plt.xlabel('Pauli Decay Term', fontsize=15)
                     plt.ylabel('Infidelity', fontsize=15)
@@ -3616,6 +3456,190 @@ def _cb_class(qpu: type[QPU]) -> type[QPU]:
                         + f'CB_infidelities{file_suffix}.svg'
                     )
                     plt.close(mfig2)
+
+        def _plot_decays(
+            self,
+            labels:           dict[str, str],
+            pauli_decays:     dict[str, np.ndarray],
+            fits:             dict[str, object],
+            pauli_fidelities: dict[str, ufloat],
+            title:            str,
+            file_name:        str,
+            download_name:    str = 'cb_decays',
+        ) -> None:
+            """Plot Pauli decays and their fits.
+
+            Draws one decay per entry of labels: the mean EV per depth
+            (markers) and the fitted A * f_P^depth curve (line), with
+            f_P ± uncertainty in the legend.
+
+            Args:
+                labels (dict[str, str]): Pauli string of each decay to
+                    plot, in plotting order, to its legend label.
+                pauli_decays (dict[str, np.ndarray]): Pauli string to its
+                    mean EVs (UFloats) per circuit depth.
+                fits (dict[str, object]): Pauli string to its fit.
+                pauli_fidelities (dict[str, ufloat]): Pauli string to its
+                    fitted fidelity.
+                title (str): figure title.
+                file_name (str): file name (without extension) of the
+                    matplotlib figures saved when Settings.save_data is
+                    True.
+                download_name (str): file name of the plotly figure's
+                    download button. Defaults to 'cb_decays'.
+            """
+            if not labels:
+                return
+            colors = qualitative.Plotly
+            all_depths = np.array(self._circuit_depths, dtype=float)
+            # Gather each Pauli's data once; both backends use it.
+            decays = []
+            for k, pauli in enumerate(labels):
+                nominal = unumpy.nominal_values(pauli_decays[pauli])
+                all_errs = unumpy.std_devs(pauli_decays[pauli])
+                valid = ~np.isnan(nominal)
+                depths = all_depths[valid]
+
+                fit = fits.get(pauli)
+                f_p = pauli_fidelities.get(pauli)
+                has_fit = bool(
+                    fit is not None and fit.fit_success and depths.size
+                )
+                xfit = yfit = None
+                if has_fit:
+                    xfit = np.linspace(0, 1.1 * depths.max(), 200)
+                    yfit = fit.predict(xfit)
+                decays.append({
+                    'pauli': pauli,
+                    'color': colors[k % len(colors)],
+                    'depths': depths,
+                    'evs': nominal[valid],
+                    'errs': all_errs[valid],
+                    'has_fit': has_fit,
+                    'xfit': xfit,
+                    'yfit': yfit,
+                    'label': _decay_label(labels[pauli], has_fit, f_p),
+                    # Matplotlib legends sit beside a fixed-size
+                    # figure, so long Pauli strings are abbreviated.
+                    'mpl_label': _decay_label(
+                        _abbreviate_pauli(labels[pauli]), has_fit, f_p
+                    ),
+                })
+
+            pfig = go.Figure()
+            for d in decays:
+                pfig.add_trace(
+                    go.Scatter(
+                        x=d['depths'], y=d['evs'], mode='markers',
+                        marker={'size': 8, 'color': d['color']},
+                        error_y={
+                            'type': 'data', 'array': d['errs'],
+                            'visible': True,
+                        },
+                        name=d['label'], legendgroup=d['pauli'],
+                        showlegend=not d['has_fit'],
+                    ),
+                )
+                if d['has_fit']:
+                    pfig.add_trace(
+                        go.Scatter(
+                            x=d['xfit'], y=d['yfit'], mode='lines',
+                            line={'color': d['color'], 'width': 2},
+                            name=d['label'], legendgroup=d['pauli'],
+                            showlegend=True,
+                        ),
+                    )
+
+            pfig.update_xaxes(
+                title_text='Cycle Depth',
+                showgrid=True,
+                title_font={'size': 20},
+            )
+            pfig.update_yaxes(
+                title_text='Expectation Value',
+                showgrid=True,
+                title_font={'size': 20},
+            )
+            pfig.update_layout(
+                height=500,
+                width=750,
+                template='plotly_white',
+                paper_bgcolor='white',
+                plot_bgcolor='#fbfbfd',
+                title_text=title,
+                margin={'t': 50},
+                legend={
+                    'font': {'size': 12},
+                    'tracegroupgap': 5
+                },
+            )
+            pfig.update_xaxes(
+                showline=True, mirror=True, linecolor='#c7c7c7',
+                linewidth=1, gridcolor='#e5e7eb', zeroline=False,
+                ticks='outside', tickfont={'size': 15},
+            )
+            pfig.update_yaxes(
+                showline=True, mirror=True, linecolor='#c7c7c7',
+                linewidth=1, gridcolor='#e5e7eb', zeroline=False,
+                ticks='outside', tickfont={'size': 15},
+            )
+            save_properties = {
+                'toImageButtonOptions': {
+                    'format': 'png', # one of png, svg, jpeg, webp
+                    'filename': download_name,
+                    'height': 500,
+                    'width': 750,
+                    'scale': 10
+                }
+            }
+            pfig.show(config=save_properties)
+
+            if Settings.save_data:
+                mfig, ax = plt.subplots(
+                    figsize=(8, 5), layout='constrained'
+                )
+                for d in decays:
+                    ax.errorbar(
+                        d['depths'], d['evs'], yerr=d['errs'],
+                        fmt='o', color=d['color'], markersize=6,
+                        capsize=3,
+                        label=(
+                            None if d['has_fit'] else d['mpl_label']
+                        ),
+                    )
+                    if d['has_fit']:
+                        ax.plot(
+                            d['xfit'], d['yfit'], '-',
+                            color=d['color'], label=d['mpl_label'],
+                        )
+                ax.set_xlabel('Cycle Depth', fontsize=15)
+                ax.set_ylabel('Expectation Value', fontsize=15)
+                ax.tick_params(axis='both', labelsize=12)
+                ax.grid(True)
+                # Each legend row takes ~1.5x the font size (text +
+                # labelspacing); keep the legend within ~80% of the
+                # figure height, leaving one row for the ellipsis.
+                legend_fontsize = 10
+                fig_height_pt = mfig.get_figheight() * 72
+                max_rows = int(
+                    0.8 * fig_height_pt / (1.5 * legend_fontsize)
+                )
+                handles, legend_labels = _truncate_legend(
+                    *ax.get_legend_handles_labels(),
+                    max_entries=max_rows - 1,
+                )
+                ax.legend(
+                    handles, legend_labels, fontsize=legend_fontsize,
+                    loc='upper left', bbox_to_anchor=(1.02, 1),
+                    borderaxespad=0,
+                )
+                mfig.suptitle(title)
+                for ext in ('png', 'pdf', 'svg'):
+                    mfig.savefig(
+                        self._data_manager._save_path + f'{file_name}.{ext}',
+                        **({'dpi': 300} if ext == 'png' else {}),
+                    )
+                plt.close(mfig)
 
         def save(self) -> None:
             """Save all circuits and data."""
